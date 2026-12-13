@@ -253,17 +253,7 @@ class QuickBooks_IPP_OAuthv1
 			$tmp = array();
 			parse_str(substr($url, $pos + 1), $tmp);
 
-			// Bad hack for magic quotes... *sigh* stupid PHP
-			if (get_magic_quotes_gpc())
-			{
-				foreach ($tmp as $key => $value)
-				{
-					if (!is_array($value))
-					{
-						$tmp[$key] = stripslashes($value);
-					}
-				}
-			}
+			// get_magic_quotes_gpc() always returns false since PHP 5.4, removed PHP 8.0 — stripslashes not needed
 
 			$params = array_merge($tmp, $params);
 
@@ -320,7 +310,7 @@ class QuickBooks_IPP_OAuthv1
 		$signature = null;
 		$retr = openssl_sign($sbs, $signature, $res);
 
-		openssl_free_key($res);
+		if (PHP_VERSION_ID < 80000) { openssl_free_key($res); } // deprecated PHP 8.0; key freed automatically
 
 		return array(
 			0 => $sbs,

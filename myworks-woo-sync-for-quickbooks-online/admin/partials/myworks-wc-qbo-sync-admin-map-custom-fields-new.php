@@ -1,4 +1,4 @@
-﻿<?php
+<?php
 if ( ! defined( 'ABSPATH' ) )
 exit;
 
@@ -21,6 +21,13 @@ if (strpos($table, $wpdb->prefix) !== 0) {
 }
 
 if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_map_wc_qbo_cf', 'map_wc_qbo_cf' ) ) {
+	# A nonce proves intent, not authorization, and every page of this plugin is
+	# registered with the 'read' capability - so any logged-in user can reach this
+	# form. Require the WooCommerce capability before mutating anything. Refs #414
+	if ( ! current_user_can( 'manage_woocommerce' ) ) {
+		wp_die( esc_html__( 'You do not have permission to change these mappings.', 'mw_wc_qbo_sync' ), '', array( 'response' => 403 ) );
+	}
+
 	
 	//$MSQS_QL->_p($_POST);die;
 	// Use esc_sql for table name and prepared statement for DELETE query

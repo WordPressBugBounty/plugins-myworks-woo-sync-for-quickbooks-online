@@ -14,6 +14,10 @@ if($MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){
 
 $page_url = 'admin.php?page=myworks-wc-qbo-sync-compt';
 
+# Plan-gated settings render disabled with an explanation instead of being hidden. Refs #442
+$is_plg_lc_p_l = $MSQS_QL->is_plg_lc_p_l();
+$pg_note = __( 'This setting is not included in your current plan - upgrade your plan to enable it.', 'mw_wc_qbo_sync' );
+
 # New
 if($MSQS_QL->use_new_qbo_local_data('class') && $MSQS_QL->get_option('mw_wc_qbo_sync_app_setting_qbo_classes_data_fetched') != 'true'){
 	# Fetch and save new QBO classes into DB
@@ -235,9 +239,16 @@ if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_save_compt_s
 		update_option('mw_wc_qbo_sync_compt_gf_qbo_item', sanitize_text_field($mw_wc_qbo_sync_compt_gf_qbo_item));
 		
 		//
-		$mw_wc_qbo_sync_compt_np_oli_fee_qb_class = '';
-		if(isset($_POST['mw_wc_qbo_sync_compt_np_oli_fee_qb_class'])){
-			$mw_wc_qbo_sync_compt_np_oli_fee_qb_class = sanitize_text_field(trim(wp_unslash($_POST['mw_wc_qbo_sync_compt_np_oli_fee_qb_class']))); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		# The field is rendered disabled when the plan does not include it, so it is absent
+		# from $_POST - keep the stored QuickBooks class instead of clearing the mapping
+		# because an unrelated setting on this page was saved. Refs #442
+		if($MSQS_QL->is_plg_lc_p_l()){
+			$mw_wc_qbo_sync_compt_np_oli_fee_qb_class = $MSQS_QL->get_option('mw_wc_qbo_sync_compt_np_oli_fee_qb_class');
+		}else{
+			$mw_wc_qbo_sync_compt_np_oli_fee_qb_class = '';
+			if(isset($_POST['mw_wc_qbo_sync_compt_np_oli_fee_qb_class'])){
+				$mw_wc_qbo_sync_compt_np_oli_fee_qb_class = sanitize_text_field(trim(wp_unslash($_POST['mw_wc_qbo_sync_compt_np_oli_fee_qb_class']))); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+			}
 		}
 		update_option('mw_wc_qbo_sync_compt_np_oli_fee_qb_class', $mw_wc_qbo_sync_compt_np_oli_fee_qb_class);
 		
@@ -471,9 +482,9 @@ if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_save_compt_s
 		}
 		
 		//$MSQS_QL->_p($wurqbct_wur_qbct_map_arr);die;
-		update_option('mw_wc_qbo_sync_wurqbld_wur_qbld_map', sanitize_text_field($mw_wc_qbo_sync_wurqbld_wur_qbld_map));
-		update_option('mw_wc_qbo_sync_wurqbcls_wur_qbcls_map', sanitize_text_field($mw_wc_qbo_sync_wurqbcls_wur_qbcls_map));
-		update_option('mw_wc_qbo_sync_wurqbct_wur_qbct_map', sanitize_text_field($mw_wc_qbo_sync_wurqbct_wur_qbct_map));
+		update_option('mw_wc_qbo_sync_wurqbld_wur_qbld_map', $mw_wc_qbo_sync_wurqbld_wur_qbld_map);
+		update_option('mw_wc_qbo_sync_wurqbcls_wur_qbcls_map', $mw_wc_qbo_sync_wurqbcls_wur_qbcls_map);
+		update_option('mw_wc_qbo_sync_wurqbct_wur_qbct_map', $mw_wc_qbo_sync_wurqbct_wur_qbct_map);
 	}	
 	
 	//WooCommerce Hear About Us
@@ -1361,12 +1372,12 @@ $list_selected.='jQuery(\'#mw_wc_qbo_sync_compt_wes_oth_ord_qb_loc\').val('.$adm
 						</tr>
 						
 						<?php 
-						if(!$MSQS_QL->is_plg_lc_p_l() && ($MSQS_QL->get_qbo_company_setting('ClassTrackingPerTxn') || $MSQS_QL->get_qbo_company_setting('ClassTrackingPerTxnLine'))):
+						if($MSQS_QL->get_qbo_company_setting('ClassTrackingPerTxn') || $MSQS_QL->get_qbo_company_setting('ClassTrackingPerTxnLine')):
 						?>
 						<tr>
 							<td width="60%"><?php esc_html_e( 'QuickBooks class for fee line item', 'mw_wc_qbo_sync' );?> :</td>
 							<td width="20%">							
-								<select name="mw_wc_qbo_sync_compt_np_oli_fee_qb_class" id="mw_wc_qbo_sync_compt_np_oli_fee_qb_class" class="filled-in production-option mw_wc_qbo_sync_select">
+								<select name="mw_wc_qbo_sync_compt_np_oli_fee_qb_class" id="mw_wc_qbo_sync_compt_np_oli_fee_qb_class" class="filled-in production-option mw_wc_qbo_sync_select"<?php if($is_plg_lc_p_l){echo ' disabled="disabled"';}?>>
 								<option value=""></option>
 								<?php echo $mw_qbo_class_list; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
 								</select>
@@ -1374,7 +1385,7 @@ $list_selected.='jQuery(\'#mw_wc_qbo_sync_compt_wes_oth_ord_qb_loc\').val('.$adm
 							<td width="20%">
 								<div class="material-icons tooltipped tooltip">?
 									<span class="tooltiptext">
-										<?php esc_html_e( 'Choose the QuickBooks class that will be used in QuickBooks to represent "fee" line items in WooCommerce.', 'mw_wc_qbo_sync' );?>
+										<?php esc_html_e( 'Choose the QuickBooks class that will be used in QuickBooks to represent "fee" line items in WooCommerce.', 'mw_wc_qbo_sync' );?><?php if($is_plg_lc_p_l){echo ' '.esc_html($pg_note);}?>
 									</span>
 								</div>
 							</td>						

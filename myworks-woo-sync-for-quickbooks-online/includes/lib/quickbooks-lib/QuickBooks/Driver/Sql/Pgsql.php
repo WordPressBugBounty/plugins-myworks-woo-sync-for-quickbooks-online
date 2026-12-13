@@ -501,7 +501,7 @@ class QuickBooks_Driver_Sql_Pgsql extends QuickBooks_Driver_Sql
 			$errnum = -1;
 			$errmsg = pg_last_error($this->_conn);
 			
-			trigger_error('PostgreSQL Error: ' . esc_html($errmsg) . ', SQL: ' . esc_html($sql), E_USER_ERROR);
+			trigger_error('PostgreSQL Error: ' . esc_html($errmsg) . ', SQL: ' . esc_html($sql), E_USER_ERROR); // phpcs:ignore QITStandard.PHP.DebugCode.DebugFunctionFound
 			return false;
 		}
 		

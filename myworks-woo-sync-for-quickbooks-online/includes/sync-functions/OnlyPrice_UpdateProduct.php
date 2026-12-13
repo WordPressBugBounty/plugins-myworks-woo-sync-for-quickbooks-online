@@ -55,14 +55,25 @@ if($include_this_function){
 			}
 
 			$item = $items[0];
-			
+
+			// Clean invalid characters from the existing QBO item name before sending
+			// back on any update. QBO validates the full object on every write, so a
+			// stale colon/tab/newline in the stored name will trigger Error:6000.
+			$existing_name = $item->getName();
+			if ( ! empty( $existing_name ) ) {
+				$cleaned_name = str_replace( array( ':', "\t", "\n", "\r" ), '', $existing_name );
+				if ( $cleaned_name !== $existing_name ) {
+					$item->setName( $cleaned_name );
+				}
+			}
+
 			/*
 			if($item->getType()=='Group'){
 				$this->save_log('Update '.$sync_item.' Error #'.$wc_product_id,'Invalid QuickBooks product (Bundle). ','Product',0);
 				return false;
 			}
 			*/
-			
+
 			//$_price = $this->get_array_isset($product_data,'_price',0);
 			$_price = $this->get_array_isset($product_data,'_regular_price',0);
 			

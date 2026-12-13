@@ -503,8 +503,8 @@ class QuickBooks_Cast
 			return $string;
 		}
 		
-		$string = preg_replace("/&#([0-9]+);/e", "QuickBooks_Cast_unicodetoutf8('\\1')", $string);
-		// $string=preg_replace("/&#[xX]([0-9A-F]+);/e","unicodetoutf8(hexdec('\\1'))",$string);
+		$string = preg_replace_callback("/&#([0-9]+);/", function($matches) { return QuickBooks_Cast_unicodetoutf8((int) $matches[1]); }, $string);
+		// $string=preg_replace_callback("/&#[xX]([0-9A-F]+);/",function($m){return QuickBooks_Cast_unicodetoutf8(hexdec($m[1]));},$string);
 		
 		return $string;
 	}

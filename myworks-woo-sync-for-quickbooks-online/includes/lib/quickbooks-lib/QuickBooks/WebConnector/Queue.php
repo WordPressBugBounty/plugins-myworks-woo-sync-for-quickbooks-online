@@ -349,7 +349,7 @@ class QuickBooks_WebConnector_Queue
 	public function debug()
 	{
 		return array(
-			'driver' => var_export($this->_driver), 
+			'driver' => var_export($this->_driver), // phpcs:ignore QITStandard.PHP.DebugCode.DebugFunctionFound
 			);
 	}
 }

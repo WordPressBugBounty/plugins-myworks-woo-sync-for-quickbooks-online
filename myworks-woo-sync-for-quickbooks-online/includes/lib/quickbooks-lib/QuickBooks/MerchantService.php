@@ -438,7 +438,7 @@ class QuickBooks_MerchantService
 	 */
 	public function useTestEnvironment($yes_or_no)
 	{
-		$this->_test = (boolean) $yes_or_no;
+		$this->_test = (bool)$yes_or_no;
 	}
 	
 	/**
@@ -449,7 +449,7 @@ class QuickBooks_MerchantService
 	 */
 	public function useLiveEnvironment($yes_or_no)
 	{
-		$this->_test = ! (boolean) $yes_or_no;
+		$this->_test = ! (bool)$yes_or_no;
 	}
 	
 	/**
@@ -460,7 +460,7 @@ class QuickBooks_MerchantService
 	 */
 	public function useMasking($yes_or_no)
 	{
-		$this->_masking = (boolean) $yes_or_no;
+		$this->_masking = (bool)$yes_or_no;
 	}
 	
 	/**
@@ -474,7 +474,7 @@ class QuickBooks_MerchantService
 	 */
 	public function useDebugMode($yes_or_no)
 	{
-		$this->_debug = (boolean) $yes_or_no;
+		$this->_debug = (bool)$yes_or_no;
 	}
 	
 	protected function _extractTagContents($tag, $data)
@@ -1412,12 +1412,17 @@ class QuickBooks_MerchantService
 		
 		if ($Card)
 		{
-			$xml .= '			<NameOnCard>' . substr(htmlspecialchars($Card->getName()), 0, 30) . '</NameOnCard>' . QUICKBOOKS_CRLF;
+			// MyWorks patch (Refs #419): limit the raw value, then escape once. Escaping first
+			// and truncating after could cut an XML entity in half and emit malformed qbXML.
+			// RE-APPLY THIS BLOCK AFTER ANY REFRESH OF THE VENDORED SDK.
+			$xml .= '			<NameOnCard>' . htmlspecialchars(substr((string) $Card->getName(), 0, 30), ENT_QUOTES | ENT_HTML5) . '</NameOnCard>' . QUICKBOOKS_CRLF;
 		}
 		
 		if ($include_address_data)
 		{
-			$xml .= '			<CreditCardAddress>' . substr(htmlspecialchars($Card->getAddress()), 0, 30) . '</CreditCardAddress>' . QUICKBOOKS_CRLF;
+			// MyWorks patch (Refs #419): as above - limit raw, then escape once.
+			// RE-APPLY THIS BLOCK AFTER ANY REFRESH OF THE VENDORED SDK.
+			$xml .= '			<CreditCardAddress>' . htmlspecialchars(substr((string) $Card->getAddress(), 0, 30), ENT_QUOTES | ENT_HTML5) . '</CreditCardAddress>' . QUICKBOOKS_CRLF;
 			$xml .= '			<CreditCardPostalCode>' . substr(str_replace(array('-', ' ', '.'), '', $Card->getPostalCode()), 0, 9) . '</CreditCardPostalCode>' . QUICKBOOKS_CRLF;
 		}
 		

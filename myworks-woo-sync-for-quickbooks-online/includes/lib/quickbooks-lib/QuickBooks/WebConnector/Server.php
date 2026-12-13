@@ -131,9 +131,11 @@ class QuickBooks_WebConnector_Server
 	{
 		$soap_options = $this->_defaults($soap_options);
 		
-		// If safe mode is turned on, this causes a NOTICE/WARNING to be issued... 
-		if (!ini_get('safe_mode'))
-		{
+		// MyWorks patch (Refs #419): PHP 8 removes functions listed in disable_functions from
+		// the function table entirely, so calling one is a fatal Error rather than a warning.
+		// Shared hosts commonly disable set_time_limit().
+		// RE-APPLY THIS BLOCK AFTER ANY REFRESH OF THE VENDORED SDK.
+		if (function_exists('set_time_limit')) {
 			set_time_limit($soap_options['time_limit']);
 		}
 		
@@ -508,7 +510,7 @@ class QuickBooks_WebConnector_Server
 				echo esc_html(' - ' . get_class($this->_server) . "\n");
 				echo "\n";
 				echo esc_html('Registered handler functions: ' . "\n");
-				print_r($this->_server->getFunctions());
+				print_r($this->_server->getFunctions()); // phpcs:ignore QITStandard.PHP.DebugCode.DebugFunctionFound
 				
 				/*
 				print("\n");

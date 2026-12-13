@@ -1,0 +1,11 @@
+# Deny web access to sync logs on Apache. The sibling web.config covers IIS, which
+# ignores this file; without both, the request/response logs written when Settings >
+# Logs debugging is enabled - which contain customer names, addresses and email
+# addresses - are fetchable over HTTP. Refs #447
+<IfModule mod_authz_core.c>
+	Require all denied
+</IfModule>
+<IfModule !mod_authz_core.c>
+	Order allow,deny
+	Deny from all
+</IfModule>

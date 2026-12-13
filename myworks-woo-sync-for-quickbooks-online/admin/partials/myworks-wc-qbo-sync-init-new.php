@@ -1,4 +1,8 @@
 <?php
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit; // Exit if accessed directly.
+}
 global $MSQS_QL;
 $isConnectionPage = (isset($_GET['page']) && sanitize_text_field($_GET['page']) == 'myworks-wc-qbo-sync-connection')?true:false;
 if(!$isConnectionPage && !(int) $MSQS_QL->get_option('mw_wc_qbo_sync_qbo_is_connected')):

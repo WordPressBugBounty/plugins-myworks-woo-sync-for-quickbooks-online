@@ -350,12 +350,12 @@ class QuickBooks_Driver_Sql_Sqlite3 extends QuickBooks_Driver_Sql
                 $errnum = -99;
                 $errmsg = 'SQLLite Query Error';
 
-                trigger_error('Error Num.: ' . esc_html($errnum) . "\n" . 'Error Msg.:' . esc_html($errmsg) . "\n" . 'SQL: ' . esc_html($sql), E_USER_ERROR);
+                trigger_error('Error Num.: ' . esc_html($errnum) . "\n" . 'Error Msg.:' . esc_html($errmsg) . "\n" . 'SQL: ' . esc_html($sql), E_USER_ERROR); // phpcs:ignore QITStandard.PHP.DebugCode.DebugFunctionFound
                 return false;
             }
         }
         catch(\Exception $e) {
-            trigger_error(esc_html($e->getMessage()));
+            trigger_error(esc_html($e->getMessage())); // phpcs:ignore QITStandard.PHP.DebugCode.DebugFunctionFound
         }
 
         return $res;

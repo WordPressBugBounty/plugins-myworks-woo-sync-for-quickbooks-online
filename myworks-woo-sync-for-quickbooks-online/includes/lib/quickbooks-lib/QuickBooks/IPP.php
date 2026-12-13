@@ -509,7 +509,7 @@ class QuickBooks_IPP
 		$xml = '<qdbapi>
 				<ticket>' . $Context->ticket() . '</ticket>
 				<apptoken>' . $Context->token() . '</apptoken>
-				<serviceProviderID>' . htmlspecialchars($provider) . '</serviceProviderID>
+				<serviceProviderID>' . htmlspecialchars($provider, ENT_QUOTES | ENT_HTML5) . '</serviceProviderID>
 				<targetURL>' . htmlspecialchars($target_url, ENT_QUOTES) . '</targetURL>
 			</qdbapi>';
 
@@ -524,7 +524,7 @@ class QuickBooks_IPP
 		$xml = '<qdbapi>
 				<ticket>' . $Context->ticket() . '</ticket>
    				<apptoken>' . $Context->token() . '</apptoken>
-   				<newappname>' . htmlspecialchars($name) . '</newappname>
+   				<newappname>' . htmlspecialchars($name, ENT_QUOTES | ENT_HTML5) . '</newappname>
 			</qdbapi>';
 
 		return $this->_IPP($Context, $url, $action, $xml);
@@ -632,7 +632,7 @@ class QuickBooks_IPP
 		$xml = '<qdbapi>
 				<ticket>' . $Context->ticket() . '</ticket>
 				<apptoken>' . $Context->token() . '</apptoken>
-				<userid>' . htmlspecialchars($userid) . '</userid>';
+				<userid>' . htmlspecialchars($userid, ENT_QUOTES | ENT_HTML5) . '</userid>';
 
 		if ($udata)
 		{
@@ -655,12 +655,12 @@ class QuickBooks_IPP
 
 		if ($email)
 		{
-			$xml .= '<email>' . htmlspecialchars($email) . '</email>';
+			$xml .= '<email>' . htmlspecialchars($email, ENT_QUOTES | ENT_HTML5) . '</email>';
 		}
 
 		if ($udata)
 		{
-			$xml .= '<udata>' . htmlspecialchars($udata) . '</udata>';
+			$xml .= '<udata>' . htmlspecialchars($udata, ENT_QUOTES | ENT_HTML5) . '</udata>';
 		}
 
 		$xml .= '
@@ -676,8 +676,8 @@ class QuickBooks_IPP
 		$xml = '<qdbapi>
 				<ticket>' . $Context->ticket() . '</ticket>
 				<apptoken>' . $Context->token() . '</apptoken>
-				<userid>' . htmlspecialchars($userid) . '</userid>
-				<usertext>' . htmlspecialchars($usertext) . '</usertext>';
+				<userid>' . htmlspecialchars($userid, ENT_QUOTES | ENT_HTML5) . '</userid>
+				<usertext>' . htmlspecialchars($usertext, ENT_QUOTES | ENT_HTML5) . '</usertext>';
 
 		if ($udata)
 		{
@@ -820,7 +820,7 @@ class QuickBooks_IPP
 	 */
 	public function useIDSParser($true_or_false)
 	{
-		$this->_ids_parser = (boolean) $true_or_false;
+		$this->_ids_parser = (bool)$true_or_false;
 		return $this->_ids_parser;
 	}
 
@@ -892,8 +892,30 @@ class QuickBooks_IPP
 					'refresh_token' => $this->_authcred['oauth_refresh_token']
 					)));
 
+				// This token refresh runs inline on ordinary page requests whenever the
+				// access token is inside its 60s expiry window, and had no timeout at
+				// all - one stalled Intuit endpoint hung the whole render. Refs #425.
+				curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, function_exists('mw_wc_qbo_sync_http_connecttimeout') ? mw_wc_qbo_sync_http_connecttimeout() : 5);
+				curl_setopt($ch, CURLOPT_TIMEOUT, function_exists('mw_wc_qbo_sync_http_timeout') ? mw_wc_qbo_sync_http_timeout() : 20);
+
+				// Windows PHP ships with no CA trust store, so TLS verification fails
+				// without an explicit bundle; use the one WordPress ships (see QuickBooks/HTTP.php).
+				if (PHP_OS_FAMILY === 'Windows' && defined('ABSPATH'))
+				{
+					$wp_ca_bundle = ABSPATH . WPINC . '/certificates/ca-bundle.crt';
+					if (is_readable($wp_ca_bundle))
+					{
+						curl_setopt($ch, CURLOPT_CAINFO, $wp_ca_bundle);
+					}
+				}
+
 				$retr = curl_exec($ch);
 				$info = curl_getinfo($ch);
+
+				if (function_exists('mw_wc_qbo_sync_note_curl_result'))
+				{
+					mw_wc_qbo_sync_note_curl_result('qbo', curl_errno($ch));
+				}
 
 				if ($info['http_code'] == 200)
 				{
@@ -938,13 +960,18 @@ class QuickBooks_IPP
 		$query = null;
 
 		$guid = QuickBooks_Utilities::GUID();
-		$minorversion = 70;//6
+		$minorversion = 75;
 		
 		if ($optype == QuickBooks_IPP_IDS::OPTYPE_ADD or $optype == QuickBooks_IPP_IDS::OPTYPE_MOD)
 		{
 			$post = true;
-			$url = $this->baseURL() . '/company/' . $realm . '/' . strtolower($resource) . '?requestid=' . $guid . '&minorversion='.$minorversion;
+			$txn_resources = array('salesreceipt', 'invoice');
+			$cf_param = in_array(strtolower($resource), $txn_resources) ? '&include=enhancedAllCustomFields' : '';
+			$url = $this->baseURL() . '/company/' . $realm . '/' . strtolower($resource) . '?requestid=' . $guid . '&minorversion='.$minorversion . $cf_param;
 			$xml = $xml_or_query;
+			// Let QBO decide whether DepartmentRef + Dimensions can coexist on a single txn.
+			// Some IES companies accept both; others throw Error 2500 "Depts element". The
+			// reactive retry below catches the rejection and re-sends without DepartmentRef.
 		}
 		else if ($optype == QuickBooks_IPP_IDS::OPTYPE_QUERY)
 		{
@@ -1008,6 +1035,18 @@ class QuickBooks_IPP
 		}
 		
 		$response = $this->_request($Context, QuickBooks_IPP::REQUEST_IDS, $url, $optype, $xml, $post,$uprd);
+
+		// Reactive IES detection: QBO AppFoundations rejects DepartmentRef with error 2500.
+		// On first failure, set the persistent IES flag, strip DepartmentRef, and retry once.
+		if (isset($txn_resources) && in_array(strtolower($resource), $txn_resources) &&
+			false !== strpos($response, '2500') &&
+			false !== strpos($response, 'Depts element')) {
+			if (function_exists('update_option')) {
+				update_option('mw_wc_qbo_sync_is_ies_company', '1', false);
+			}
+			$xml = preg_replace('/<DepartmentRef\b[^>]*>.*?<\/DepartmentRef>/s', '', $xml);
+			$response = $this->_request($Context, QuickBooks_IPP::REQUEST_IDS, $url, $optype, $xml, $post,$uprd);
+		}
 
 		// print('URL is [' . $url . ']');
 		//die('RESPONSE IS [' . $response . ']');
@@ -1161,7 +1200,7 @@ class QuickBooks_IPP
 	 */
 	public function useMasking($yes_or_no)
 	{
-		$this->_masking = (boolean) $yes_or_no;
+		$this->_masking = (bool)$yes_or_no;
 	}
 
 	/**
@@ -1175,7 +1214,7 @@ class QuickBooks_IPP
 	 */
 	public function useDebugMode($yes_or_no)
 	{
-		$this->_debug = (boolean) $yes_or_no;
+		$this->_debug = (bool)$yes_or_no;
 	}
 
 
@@ -1554,7 +1593,7 @@ class QuickBooks_IPP
 			
 		} catch (Exception $e) {
 			// Fallback: write to error log if WooCommerce logging fails
-			error_log('QuickBooks Logging Error: ' . $e->getMessage());
+			error_log('QuickBooks Logging Error: ' . $e->getMessage()); // phpcs:ignore QITStandard.PHP.DebugCode.DebugFunctionFound
 		}
 	}
 
@@ -1588,7 +1627,7 @@ class QuickBooks_IPP
 			
 			libxml_use_internal_errors($previous_setting);
 		} catch (Exception $e) {
-			error_log('XML formatting error: ' . $e->getMessage());
+			error_log('XML formatting error: ' . $e->getMessage()); // phpcs:ignore QITStandard.PHP.DebugCode.DebugFunctionFound
 		}
 
 		// Fallback: return original data if formatting fails

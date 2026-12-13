@@ -219,7 +219,11 @@ class QuickBooks_Callbacks_SQL_Errors
 				
 				
 				break;
-			case '0x8004040D':	// The ticket parameter is invalid  (how does this happen!?!)
+			// MyWorks patch (Refs #419): 0x8004040D is 2147746829. The previous literal,
+			// 2147877901, is 0x8006040D - a hex transcription slip - so the invalid-ticket
+			// response never matched and fell through to normal error handling.
+			// RE-APPLY THIS BLOCK AFTER ANY REFRESH OF THE VENDORED SDK.
+			case '2147746829':	// The ticket parameter is invalid  (how does this happen!?!) - was '0x8004040D'
 				
 				return true;
 		}

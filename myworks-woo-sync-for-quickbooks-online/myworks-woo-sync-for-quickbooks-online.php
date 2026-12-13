@@ -9,7 +9,7 @@
  * Plugin Name:       MyWorks Sync for WooCommerce & QuickBooks Online
  * Plugin URI:        https://myworks.software/integrations/sync-woocommerce-quickbooks-online
  * Description:       Automatically sync your WooCommerce store with QuickBooks Online - in real-time! Easily sync customers, orders, payments, products, inventory and more between your WooCommerce store and QuickBooks Online. Your complete solution to streamline your accounting workflow.
- * Version:           3.0.3
+ * Version:           3.1.2
  * Author:            MyWorks
  * Author URI:        https://myworks.software/
  * License:           GPL v2 or later
@@ -22,7 +22,7 @@
  * Requires PHP: 7.3
  * Requires Plugins: woocommerce
  * WC requires at least: 3.0
- * WC tested up to: 10.4
+ * WC tested up to: 11.4.0
  *
  * Copyright: © 2011-2025 MyWorks.
  */
@@ -83,9 +83,14 @@ function myworks_woo_sync_for_quickbooks_online_activate() {
 	global $wp_filesystem;
 	$old_plugin = 'myworks-wc-qbo-sync/myworks-wc-qbo-sync.php';
 	$old_plugin_path = WP_PLUGIN_DIR.'/'.$old_plugin;
-	if(file_exists($old_plugin_path)){
-		if($wp_filesystem->delete( $old_plugin_path , true )){
-			//Old Plugin Directory Deleted
+	if ( file_exists( $old_plugin_path ) ) {
+		// $wp_filesystem is not initialised during activation; calling ->delete() on null was a fatal.
+		// WP_Filesystem() can return false yet leave an unconnected object (e.g. FTP without
+		// credentials), and an object set earlier in the request may be one of those, so always
+		// (re)initialise and only delete when this call reported success.
+		require_once ABSPATH . 'wp-admin/includes/file.php';
+		if ( WP_Filesystem() && ! empty( $wp_filesystem ) ) {
+			$wp_filesystem->delete( $old_plugin_path, true );
 		}
 	}	
 	

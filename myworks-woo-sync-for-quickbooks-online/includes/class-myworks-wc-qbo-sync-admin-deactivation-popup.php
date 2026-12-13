@@ -113,11 +113,18 @@ public function mw_admin_deactivation_popup_footer() {
 
             formData = $(this).serialize();
 
+            var genericErrorMsg = 'Something went wrong. Please try again, or use "Skip & Deactivate".';
+
             $.post('<?php echo esc_js(admin_url( 'admin-ajax.php' )); ?>', formData, function(response) {
-                if(response) {
+                if (response && response.success) {
                     $.modal.close();
                     location.href = deactivateLink.attr('href');
+                } else {
+                    var msg = (response && response.data && response.data.message) ? response.data.message : genericErrorMsg;
+                    alert(msg);
                 }
+            }).fail(function() {
+                alert(genericErrorMsg);
             });
 
         });     

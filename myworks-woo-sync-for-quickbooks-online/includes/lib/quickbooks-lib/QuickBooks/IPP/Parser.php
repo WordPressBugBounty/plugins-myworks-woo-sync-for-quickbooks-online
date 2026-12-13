@@ -325,8 +325,7 @@ class QuickBooks_IPP_Parser
 								$types[$type] = array();
 							}
 
-							$class = 'QuickBooks_IPP_Object_' . $Child->name();
-							$Object = new $class();
+							$Object = $this->_instantiateObject($Child->name());
 
 							foreach ($Child->children() as $Data)
 							{
@@ -365,8 +364,7 @@ class QuickBooks_IPP_Parser
 
 						foreach ($List->children() as $Child)
 						{
-							$class = 'QuickBooks_IPP_Object_' . $Child->name();
-							$Object = new $class();
+							$Object = $this->_instantiateObject($Child->name());
 
 							foreach ($Child->children() as $Data)
 							{
@@ -417,8 +415,7 @@ class QuickBooks_IPP_Parser
 
 					foreach ($List->children() as $Child)
 					{
-						$class = 'QuickBooks_IPP_Object_' . $Child->name();
-						$Object = new $class();
+						$Object = $this->_instantiateObject($Child->name());
 
 						foreach ($Child->children() as $Data)
 						{
@@ -456,8 +453,7 @@ class QuickBooks_IPP_Parser
 					$list = array();
 					foreach ($List->children() as $Child)
 					{
-						$class = 'QuickBooks_IPP_Object_' . $Child->name();
-						$Object = new $class();
+						$Object = $this->_instantiateObject($Child->name());
 
 						foreach ($Child->children() as $Data)
 						{
@@ -541,6 +537,25 @@ class QuickBooks_IPP_Parser
 		}
 	}
 
+	/**
+	 * Instantiate the IPP object class for an XML node name, falling back to
+	 * the generic QuickBooks_IPP_Object when Intuit introduces a node this
+	 * library has no class for yet (e.g. EnabledSurchargeInfo from the 2026
+	 * surcharge rollout) - unknown response fields must degrade gracefully
+	 * instead of fataling mid-parse.
+	 */
+	protected function _instantiateObject($name)
+	{
+		$class = 'QuickBooks_IPP_Object_' . $name;
+
+		if (!class_exists($class))
+		{
+			$class = 'QuickBooks_IPP_Object';
+		}
+
+		return new $class();
+	}
+
 	protected function _push($Node, $Object)
 	{
 		$name = $Node->name();
@@ -558,8 +573,7 @@ class QuickBooks_IPP_Parser
 
 		if ($Node->hasChildren())
 		{
-			$class = 'QuickBooks_IPP_Object_' . $name;
-			$Subobject = new $class();
+			$Subobject = $this->_instantiateObject($name);
 
 			foreach ($Node->children() as $Subnode)
 			{

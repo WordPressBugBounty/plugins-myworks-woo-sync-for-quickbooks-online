@@ -41,3 +41,8 @@ if($tab=='inventory'){
 	
 	require_once plugin_dir_path( __FILE__ ) . 'myworks-wc-qbo-sync-admin-pull-dashboard.php';
 }
+
+// Track Mixpanel event
+if ( class_exists( 'MyWorks_WC_QBO_Sync_Mixpanel_Integration' ) ) {
+	MyWorks_WC_QBO_Sync_Mixpanel_Integration::track_event( 'Pull: Viewed', array( 'pull_type' => ! empty( $tab ) ? $tab : 'dashboard' ) );
+}

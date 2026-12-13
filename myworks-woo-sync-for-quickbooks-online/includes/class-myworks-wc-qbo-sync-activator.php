@@ -190,21 +190,21 @@ class MyWorks_WC_QBO_Sync_Activator {
 		`is_wc_order` INT(1) NOT NULL DEFAULT '0',
 		PRIMARY KEY (`id`)
 		)";
-		/*
 		$sql[] = "CREATE TABLE IF NOT EXISTS `{$wpdb->prefix}mw_wc_qbo_sync_promo_code_product_map` (
 		`id` int(11) NOT NULL AUTO_INCREMENT,
 		`promo_id` int(11) NOT NULL,
 		`qbo_product_id` int(11) NOT NULL,
 		`class_id` VARCHAR( 255 ) NOT NULL,
+		`dimension_ids` VARCHAR( 255 ) NOT NULL DEFAULT '',
 		PRIMARY KEY (`id`)
 		)";
-		*/
 
 		$sql[] = "CREATE TABLE IF NOT EXISTS `{$wpdb->prefix}mw_wc_qbo_sync_shipping_product_map` (
 		`id` int(11) NOT NULL AUTO_INCREMENT,
 		`wc_shippingmethod` varchar(255) NOT NULL,
 		`qbo_product_id` int(11) NOT NULL,
 		`class_id` VARCHAR( 255 ) NOT NULL,
+		`dimension_ids` VARCHAR( 255 ) NOT NULL DEFAULT '',
 		PRIMARY KEY (`id`)
 		)";
 
@@ -249,7 +249,8 @@ class MyWorks_WC_QBO_Sync_Activator {
 		`success` int(11) NOT NULL,
 		`log_type` varchar(255) NOT NULL,
 		`added_date` datetime NOT NULL,
-		PRIMARY KEY (`id`)
+		PRIMARY KEY (`id`),
+		KEY `added_date` (`added_date`)
 		)";
 
 		$sql[] = "CREATE TABLE IF NOT EXISTS `{$wpdb->prefix}mw_wc_qbo_sync_qbo_customers` (
@@ -284,6 +285,7 @@ class MyWorks_WC_QBO_Sync_Activator {
 		`wc_product_id` int(11) NOT NULL,
 		`quickbook_product_id` int(11) NOT NULL,
 		`class_id` VARCHAR( 255 ) NOT NULL,
+		`dimension_ids` VARCHAR( 255 ) NOT NULL DEFAULT '',
 		PRIMARY KEY (`id`)
 		)";
 
@@ -292,6 +294,7 @@ class MyWorks_WC_QBO_Sync_Activator {
 		`itemid` int(11) NOT NULL,
 		`name` varchar(255) NOT NULL,
 		`sku` varchar(255) NOT NULL,
+		`mpn` varchar(255) NOT NULL DEFAULT '',
 		`product_type` varchar(255) NOT NULL,
 		`parent_id` int(11) NOT NULL,
 		PRIMARY KEY (`ID`)
@@ -302,7 +305,24 @@ class MyWorks_WC_QBO_Sync_Activator {
 		`wc_variation_id` int(11) NOT NULL,
 		`quickbook_product_id` int(11) NOT NULL,
 		`class_id` varchar(255) NOT NULL,
+		`dimension_ids` VARCHAR( 255 ) NOT NULL DEFAULT '',
 		PRIMARY KEY (`id`)
+		)";
+
+		$sql[] = "CREATE TABLE IF NOT EXISTS `{$wpdb->prefix}mw_wc_qbo_sync_line_item_rules_map` (
+		`id` int(11) NOT NULL AUTO_INCREMENT,
+		`match_field` varchar(32) NOT NULL DEFAULT '',
+		`match_value` varchar(255) NOT NULL DEFAULT '',
+		`qbo_product_id` int(11) NOT NULL DEFAULT 0,
+		`class_id` varchar(255) NOT NULL DEFAULT '',
+		`location_id` varchar(255) NOT NULL DEFAULT '',
+		`dimension_ids` varchar(255) NOT NULL DEFAULT '',
+		`sort_order` int(11) NOT NULL DEFAULT 0,
+		`enabled` tinyint(1) NOT NULL DEFAULT 1,
+		`created_at` datetime NULL DEFAULT NULL,
+		`updated_at` datetime NULL DEFAULT NULL,
+		PRIMARY KEY (`id`),
+		KEY `match_field_enabled` (`match_field`, `enabled`)
 		)";
 		
 		$sql[] = "CREATE TABLE IF NOT EXISTS `{$wpdb->prefix}mw_wc_qbo_sync_wq_cf_map` (
@@ -330,6 +350,9 @@ class MyWorks_WC_QBO_Sync_Activator {
 			}
 		}
 
+		// Add dimension_id columns to existing tables if they don't exist
+		self::add_dimension_columns_if_missing();
+
 		#New - Empty Check - Add Default Value
 		$pa_op_ecav_arr = array(
 			'mw_wc_qbo_sync_save_log_for' => 30,
@@ -337,7 +360,6 @@ class MyWorks_WC_QBO_Sync_Activator {
 			'mw_wc_qbo_sync_connection_number' => 1,
 			'mw_wc_qbo_sync_rt_push_enable' => 'true',
 			#'mw_wc_qbo_sync_select2_ajax' => 'true',
-			'mw_wc_qbo_sync_select2_status' => 'true',
 			'mw_wc_qbo_sync_rt_push_items' => 'Invoice,Payment,Refund',
 			'mw_wc_qbo_sync_store_currency' => get_option('woocommerce_currency'),
 			'mw_wc_qbo_sync_specific_order_status' => 'wc-processing,wc-completed',
@@ -420,6 +442,243 @@ class MyWorks_WC_QBO_Sync_Activator {
 		$log_data['added_date'] = date('Y-m-d H:i:s');
 		
 		$wpdb->insert($table, $log_data);
+	}
+
+	/**
+	 * Add the dimension column to mapping tables if it doesn't exist.
+	 * Product/variation pair tables use `dimension_ids` (plural — multi-select multi-value);
+	 * shipping/coupon maps still use the single-value `dimension_id`.
+	 * Can be called at runtime to ensure columns exist.
+	 *
+	 * @since    1.0.0
+	 */
+	public static function add_dimension_columns_if_missing() {
+		global $wpdb;
+
+		self::create_line_item_rules_map_table_if_missing();
+
+		$tables = array(
+			$wpdb->prefix . 'mw_wc_qbo_sync_product_pairs'         => 'dimension_ids',
+			$wpdb->prefix . 'mw_wc_qbo_sync_variation_pairs'       => 'dimension_ids',
+			$wpdb->prefix . 'mw_wc_qbo_sync_shipping_product_map'  => 'dimension_ids',
+			$wpdb->prefix . 'mw_wc_qbo_sync_promo_code_product_map'=> 'dimension_ids',
+		);
+
+		foreach ($tables as $table => $column) {
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safely constructed
+			$table_exists = $wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $table));
+			if (!$table_exists) {
+				continue;
+			}
+
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safely constructed
+			$column_exists = $wpdb->get_var($wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- table name is a $wpdb->prefix concatenation, not user input; values are prepared
+				"SHOW COLUMNS FROM `{$table}` LIKE %s",
+				$column
+			));
+			if ($column_exists) {
+				continue;
+			}
+
+			// Skip if the legacy `dimension_id` column already exists on a pair table
+			// — the rename helper handles that case.
+			if ($column === 'dimension_ids') {
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static check
+				$legacy_exists = $wpdb->get_var($wpdb->prepare(
+					// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- table name is a $wpdb->prefix concatenation, not user input; values are prepared
+					"SHOW COLUMNS FROM `{$table}` LIKE %s",
+					'dimension_id'
+				));
+				if ($legacy_exists) {
+					continue;
+				}
+			}
+
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static column def, safe table name
+			$wpdb->query("ALTER TABLE `{$table}` ADD COLUMN `{$column}` VARCHAR(255) NOT NULL DEFAULT ''");
+		}
+	}
+
+	/**
+	 * Rename legacy `dimension_id` → `dimension_ids` on product_pairs, variation_pairs,
+	 * shipping_product_map, and promo_code_product_map. Idempotent; runs once via a
+	 * transient gate from class-myworks-wc-qbo-sync.php. Existing single-value rows
+	 * survive untouched — a single combo with no comma is still a valid one-element
+	 * list under the new multi-value semantics.
+	 */
+	public static function rename_dimension_id_to_dimension_ids_if_needed() {
+		global $wpdb;
+
+		$tables = array(
+			$wpdb->prefix . 'mw_wc_qbo_sync_product_pairs',
+			$wpdb->prefix . 'mw_wc_qbo_sync_variation_pairs',
+			$wpdb->prefix . 'mw_wc_qbo_sync_shipping_product_map',
+			$wpdb->prefix . 'mw_wc_qbo_sync_promo_code_product_map',
+		);
+
+		foreach ($tables as $table) {
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static table name
+			$table_exists = $wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $table));
+			if (!$table_exists) {
+				continue;
+			}
+
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static table name
+			$has_new = $wpdb->get_var($wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- table name is a $wpdb->prefix concatenation, not user input; values are prepared
+				"SHOW COLUMNS FROM `{$table}` LIKE %s",
+				'dimension_ids'
+			));
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static table name
+			$has_old = $wpdb->get_var($wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- table name is a $wpdb->prefix concatenation, not user input; values are prepared
+				"SHOW COLUMNS FROM `{$table}` LIKE %s",
+				'dimension_id'
+			));
+
+			if ($has_old && !$has_new) {
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static column def, safe table name
+				$wpdb->query("ALTER TABLE `{$table}` CHANGE COLUMN `dimension_id` `dimension_ids` VARCHAR(255) NOT NULL DEFAULT ''");
+			}
+		}
+	}
+
+	public static function create_line_item_rules_map_table_if_missing() {
+		global $wpdb;
+
+		$table = $wpdb->prefix . 'mw_wc_qbo_sync_line_item_rules_map';
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is safely constructed
+		$table_exists = $wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $table));
+		if ($table_exists) {
+			return;
+		}
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Schema is static, table name safely constructed
+		$wpdb->query("CREATE TABLE IF NOT EXISTS `{$table}` (
+			`id` int(11) NOT NULL AUTO_INCREMENT,
+			`match_field` varchar(32) NOT NULL DEFAULT '',
+			`match_value` varchar(255) NOT NULL DEFAULT '',
+			`qbo_product_id` int(11) NOT NULL DEFAULT 0,
+			`class_id` varchar(255) NOT NULL DEFAULT '',
+			`location_id` varchar(255) NOT NULL DEFAULT '',
+			`dimension_ids` varchar(255) NOT NULL DEFAULT '',
+			`sort_order` int(11) NOT NULL DEFAULT 0,
+			`enabled` tinyint(1) NOT NULL DEFAULT 1,
+			`created_at` datetime NULL DEFAULT NULL,
+			`updated_at` datetime NULL DEFAULT NULL,
+			PRIMARY KEY (`id`),
+			KEY `match_field_enabled` (`match_field`, `enabled`)
+		)");
+	}
+
+	/**
+	 * Rename the rules table's legacy `dimension_id` column to `dimension_ids` for
+	 * consistency with the pair tables (multi-value, comma-joined def_id:val_id pairs).
+	 * The column was vestigial after the location_id split; now we reuse it for the
+	 * Rules → Dimension multi-select feature. Idempotent.
+	 */
+	public static function rename_rules_dimension_id_to_dimension_ids_if_needed() {
+		global $wpdb;
+
+		$table = $wpdb->prefix . 'mw_wc_qbo_sync_line_item_rules_map';
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static table name
+		$table_exists = $wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $table));
+		if (!$table_exists) {
+			return;
+		}
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static table name
+		$has_new = $wpdb->get_var($wpdb->prepare(
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- table name is a $wpdb->prefix concatenation, not user input; values are prepared
+			"SHOW COLUMNS FROM `{$table}` LIKE %s",
+			'dimension_ids'
+		));
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static table name
+		$has_old = $wpdb->get_var($wpdb->prepare(
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- table name is a $wpdb->prefix concatenation, not user input; values are prepared
+			"SHOW COLUMNS FROM `{$table}` LIKE %s",
+			'dimension_id'
+		));
+
+		if ($has_old && !$has_new) {
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static column def, safe table name
+			$wpdb->query("ALTER TABLE `{$table}` CHANGE COLUMN `dimension_id` `dimension_ids` VARCHAR(255) NOT NULL DEFAULT ''");
+		} elseif (!$has_old && !$has_new) {
+			// Fresh-ish install missing both: add the new column.
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static column def, safe table name
+			$wpdb->query("ALTER TABLE `{$table}` ADD COLUMN `dimension_ids` VARCHAR(255) NOT NULL DEFAULT '' AFTER `location_id`");
+		}
+	}
+
+	/**
+	 * Add the rules table's location_id column on existing installs and move
+	 * legacy Department values out of dimension_id (where they had been
+	 * conflated). Custom-Dimension combos (def_id:val_id) are left in
+	 * dimension_id as vestigial data — the Rules UI no longer surfaces them.
+	 */
+	public static function add_rules_location_column_if_missing() {
+		global $wpdb;
+
+		$table = $wpdb->prefix . 'mw_wc_qbo_sync_line_item_rules_map';
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static table name
+		$table_exists = $wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $table));
+		if (!$table_exists) {
+			return;
+		}
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static table name
+		$column_exists = $wpdb->get_var($wpdb->prepare(
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- table name is a $wpdb->prefix concatenation, not user input; values are prepared
+			"SHOW COLUMNS FROM `{$table}` LIKE %s",
+			'location_id'
+		));
+		if ($column_exists) {
+			return;
+		}
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static column def, safe table name
+		$wpdb->query("ALTER TABLE `{$table}` ADD COLUMN `location_id` VARCHAR(255) NOT NULL DEFAULT '' AFTER `class_id`");
+
+		// Backfill: plain integer dimension_id values were Department IDs (conflated). Move them.
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static SQL, safe table name
+		$wpdb->query("UPDATE `{$table}` SET `location_id` = `dimension_id`, `dimension_id` = '' WHERE `dimension_id` <> '' AND `dimension_id` NOT LIKE '%:%'");
+	}
+
+	/**
+	 * Add an index on the log table's `added_date` for installs created before it
+	 * was part of the schema.
+	 *
+	 * Every save_log() call prunes old rows with `DELETE ... WHERE added_date < %s`,
+	 * and the daily Mixpanel summary filters on a date range — both scanned the whole
+	 * table without this index.
+	 *
+	 * @return bool True when the index is present (already there, or just created).
+	 *              False if the table is missing or the ALTER failed, so the caller
+	 *              can retry sooner instead of caching the failure for a week.
+	 */
+	public static function add_log_added_date_index_if_missing() {
+		global $wpdb;
+
+		$table = $wpdb->prefix . 'mw_wc_qbo_sync_log';
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static table name
+		$table_exists = $wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $table));
+		if (!$table_exists) {
+			return false;
+		}
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static table name
+		$index_exists = $wpdb->get_var($wpdb->prepare(
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- table name is a $wpdb->prefix concatenation, not user input; values are prepared
+			"SHOW INDEX FROM `{$table}` WHERE Key_name = %s",
+			'added_date'
+		));
+		if ($index_exists) {
+			return true;
+		}
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static index def, safe table name
+		return false !== $wpdb->query("ALTER TABLE `{$table}` ADD INDEX `added_date` (`added_date`)");
 	}
 
 }

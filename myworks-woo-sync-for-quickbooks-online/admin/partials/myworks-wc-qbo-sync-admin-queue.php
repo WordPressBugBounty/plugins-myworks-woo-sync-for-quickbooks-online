@@ -22,7 +22,13 @@ if ( ! defined( 'ABSPATH' ) )
 
  //
  $del_queue_id = (isset($_GET['del_queue']))?(int) $_GET['del_queue']:0;
- if($del_queue_id){
+if ( $del_queue_id ) {
+	// A GET that deletes a queue row needs a nonce and the capability, or any page a logged-in
+	// shop manager loads (an <img> is enough) can wipe pending syncs by guessing sequential IDs.
+	check_admin_referer( 'mw_wc_qbo_sync_del_queue_' . $del_queue_id );
+	if ( ! current_user_can( 'manage_woocommerce' ) ) {
+		wp_die( esc_html__( 'You do not have permission to do this.', 'mw_wc_qbo_sync' ) );
+	}
 	 $wpdb->query($wpdb->prepare("DELETE FROM `".$wpdb->prefix."mw_wc_qbo_sync_real_time_sync_queue` WHERE `id` = %d AND `run` = 0 ",$del_queue_id));
 	 $MSQS_QL->redirect($page_url);
  }
@@ -138,7 +144,16 @@ if($s_ncrt_cdt_diff < 0){
 		<td><?php echo esc_html($data['item_action'])?></td>
 		<td><?php echo esc_html($data['item_id'])?></td>		
 		<td><?php echo esc_html($data['added_date'])?></td>
-		<td style="text-align:center;"><a class="mwqslld_btn" title="Delete" href="javascript:void(0);" onclick="javascript:if(confirm('<?php echo esc_html__('Are you sure, you want to delete this!','mw_wc_qbo_sync')?>')){window.location='<?php echo  esc_url_raw($page_url);?>&del_queue=<?php echo esc_attr($data['id'])?>';}">x</a></td>
+		<?php
+		$del_queue_url = add_query_arg(
+			array(
+				'del_queue' => (int) $data['id'],
+				'_wpnonce'  => wp_create_nonce( 'mw_wc_qbo_sync_del_queue_' . (int) $data['id'] ),
+			),
+			admin_url( $page_url )
+		);
+		?>
+		<td style="text-align:center;"><a class="mwqslld_btn" title="Delete" href="javascript:void(0);" onclick="javascript:if(confirm('<?php echo esc_js( __( 'Are you sure, you want to delete this!', 'mw_wc_qbo_sync' ) ); ?>')){window.location='<?php echo esc_js( esc_url_raw( $del_queue_url ) ); ?>';}">x</a></td>
 		
 	</tr>
 	<?php $i++;endforeach;?>

@@ -9866,7 +9866,7 @@ public static function InventoryAssemblyLevelsRequest($requestID, $user, $action
 								case QuickBooks_WebConnector_Server_SQL::CONFLICT_NEWER:
 								
 									$msg = 'Conflict mode: (newer) ' . esc_html($callback_config['conflicts']) . ' is not supported right now.';
-									trigger_error(esc_html($msg));
+									trigger_error(esc_html($msg)); // phpcs:ignore QITStandard.PHP.DebugCode.DebugFunctionFound
 									die(esc_html($msg));
 								
 								case QuickBooks_WebConnector_Server_SQL::CONFLICT_QUICKBOOKS:
@@ -9883,7 +9883,7 @@ public static function InventoryAssemblyLevelsRequest($requestID, $user, $action
 								case QuickBooks_WebConnector_Server_SQL::CONFLICT_CALLBACK:
 									
 									$msg = 'Conflict mode: (callback) ' . esc_html($callback_config['conflicts']) . ' is not supported right now.';
-									trigger_error(esc_html($msg));
+									trigger_error(esc_html($msg)); // phpcs:ignore QITStandard.PHP.DebugCode.DebugFunctionFound
 									die(esc_html($msg));
 									
 									break;

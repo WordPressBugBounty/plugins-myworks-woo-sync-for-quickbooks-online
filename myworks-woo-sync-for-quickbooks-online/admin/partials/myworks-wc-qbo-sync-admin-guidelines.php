@@ -41,8 +41,8 @@ $pv_tab = false;
 
 <div class="container guide-bg-none">
     <div class="guide-wrap">
-        <div class="guide-outer">
-            <div class="guidelines">
+        <div class="guide-outer" style="padding: 7px 20px 12px; margin-top: 35px; border-left: 0; border-right: 0; outline: none; display: inline-block;">
+            <div class="guidelines" style="display: none;">
             <?php if($page == 'myworks-wc-qbo-map'){ ?>
              <div class="common-content">
 			  <?php if($tab == 'product' && empty($variation)):?>
@@ -78,7 +78,7 @@ $pv_tab = false;
 			  
              </div>
             <?php } ?>
-                <div class="tab_prdct_sect">    
+                <div class="tab_prdct_sect">
                     <ul>
                         <li><span class="toggle-btn">Guidelines <i class="fa fa-angle-down"></i></span></li>
                         <?php if($pv_tab && $page == 'myworks-wc-qbo-map' && $tab == 'product'){ ?>
@@ -93,8 +93,8 @@ $pv_tab = false;
                         <?php } ?>
                         <?php } ?>
                     </ul>
-                
-                    <div id="guide-target" >                        
+
+                    <div id="guide-target" >
                         <?php
                         switch ($page) {
                             case "myworks-wc-qbo-sync-settings":
@@ -105,7 +105,7 @@ $pv_tab = false;
                                 break;
                             case "myworks-wc-qbo-push":
                                 echo __mwqbo_push_page_guide(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
-                                break;                          
+                                break;
                             default:
                                 echo __mwqbo_default_guide(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
                         }
@@ -116,18 +116,103 @@ $pv_tab = false;
         </div>
         
         <div class="guide-dropdown-outer guide-responsive">
-        
+
+            <?php
+            $show_rescan_btn = ( $page === 'myworks-wc-qbo-sync-settings' || $page === 'myworks-wc-qbo-map' );
+            if ( $show_rescan_btn ) :
+            ?>
+            <!-- Rescan Data Dropdown -->
+            <input type="hidden" id="mwqs_rescan_nonce" value="<?php echo esc_attr( wp_create_nonce( 'mw_wc_qbo_sync_rescan_data' ) ); ?>">
+            <div class="aoutomated-outer g-d-o-btn" id="mwqs_rescan_dropdown_wrap" <?php if($page === 'myworks-wc-qbo-sync-settings' || ($page === 'myworks-wc-qbo-map' && in_array($tab, array('custom-fields', 'tax-class', 'coupons')))) echo 'style="margin-right:20px;"'; ?>>
+                <div class="col col-m auto-map-btn">
+                    <span class="dropbtn col-m-btn" id="mwqs_rescan_btn"><?php esc_html_e( 'Rescan QuickBooks Data', 'mw_wc_qbo_sync' ); ?> <i class="fa fa-angle-down"></i></span>
+                    <div class="dropdown-content">
+                        <ul class="guide-accordion">
+                            <li><a href="javascript:void(0);" class="mwqs-rescan-item" data-type="qbo_products"><?php esc_html_e( 'Rescan Products', 'mw_wc_qbo_sync' ); ?></a></li>
+                            <li><a href="javascript:void(0);" class="mwqs-rescan-item" data-type="qbo_customers"><?php esc_html_e( 'Rescan Customers', 'mw_wc_qbo_sync' ); ?></a></li>
+                            <li><a href="javascript:void(0);" class="mwqs-rescan-item" data-type="qbo_data"><?php esc_html_e( 'Rescan Other Lists', 'mw_wc_qbo_sync' ); ?></a></li>
+                        </ul>
+                    </div>
+                </div>
+            </div>
+            <!-- Rescan Result Modal -->
+            <div id="mwqs_rescan_modal_overlay" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.5); z-index:999999;">
+                <div id="mwqs_rescan_modal" style="position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); background:#fff; border-radius:6px; padding:30px 35px; min-width:280px; text-align:center; box-shadow:0 4px 20px rgba(0,0,0,0.3);">
+                    <div id="mwqs_rescan_modal_icon" style="font-size:42px; color:#2196F3; margin-bottom:10px;">&#10003;</div>
+                    <h3 style="margin:0 0 15px; color:#333; font-size:18px;" id="mwqs_rescan_modal_title"><?php esc_html_e( 'Rescan Complete!', 'mw_wc_qbo_sync' ); ?></h3>
+                    <div id="mwqs_rescan_modal_body" style="font-size:15px; color:#555; line-height:1.8;"></div>
+                    <button id="mwqs_rescan_modal_close" style="margin-top:20px; background:#017cb7; color:#fff; border:none; padding:10px 28px; border-radius:4px; font-size:14px; cursor:pointer;"><?php esc_html_e( 'OK', 'mw_wc_qbo_sync' ); ?></button>
+                </div>
+            </div>
+            <script type="text/javascript">
+            jQuery(document).ready(function($){
+                // Handle rescan item click (dropdown opens on CSS hover)
+                $('.mwqs-rescan-item').on('click', function(){
+                    var type = $(this).data('type');
+
+                    // QuickBooks side: AJAX
+                    var $btn = $('#mwqs_rescan_btn');
+                    var originalHtml = $btn.html();
+                    $btn.html('<?php echo esc_js( __( 'Rescanning...', 'mw_wc_qbo_sync' ) ); ?> <span class="spinner is-active" style="float:none;margin:0 0 0 4px;vertical-align:middle;"></span>').prop('disabled', true);
+
+                    jQuery.ajax({
+                        type: 'POST',
+                        url: ajaxurl,
+                        data: {
+                            action: 'mw_wc_qbo_sync_rescan_data',
+                            rescan_nonce: $('#mwqs_rescan_nonce').val(),
+                            rescan_type: type
+                        },
+                        success: function(response){
+                            $btn.html(originalHtml).prop('disabled', false);
+                            if ( response && response.success ) {
+                                var data = response.data;
+                                if ( data.redirect ) {
+                                    window.location.href = data.redirect;
+                                    return;
+                                }
+                                $('#mwqs_rescan_modal_icon').html('&#10003;').css('color','#2196F3');
+                                $('#mwqs_rescan_modal_title').text('<?php echo esc_js( __( 'Rescan Complete!', 'mw_wc_qbo_sync' ) ); ?>');
+                                $('#mwqs_rescan_modal_body').html(data.message || '');
+                                $('#mwqs_rescan_modal_overlay').fadeIn(200);
+                                if ( data.reload ) {
+                                    setTimeout(function(){ location.reload(); }, 1500);
+                                }
+                            } else {
+                                var errMsg = (response && response.data && response.data.message) ? response.data.message : '<?php echo esc_js( __( 'An error occurred. Please try again.', 'mw_wc_qbo_sync' ) ); ?>';
+                                $('#mwqs_rescan_modal_icon').html('&#10007;').css('color','#e53935');
+                                $('#mwqs_rescan_modal_title').text('<?php echo esc_js( __( 'Rescan Failed', 'mw_wc_qbo_sync' ) ); ?>');
+                                $('#mwqs_rescan_modal_body').html(errMsg);
+                                $('#mwqs_rescan_modal_overlay').fadeIn(200);
+                            }
+                        },
+                        error: function(){
+                            $btn.html(originalHtml).prop('disabled', false);
+                            $('#mwqs_rescan_modal_icon').html('&#10007;').css('color','#e53935');
+                            $('#mwqs_rescan_modal_title').text('<?php echo esc_js( __( 'Rescan Failed', 'mw_wc_qbo_sync' ) ); ?>');
+                            $('#mwqs_rescan_modal_body').html('<?php echo esc_js( __( 'An error occurred. Please try again.', 'mw_wc_qbo_sync' ) ); ?>');
+                            $('#mwqs_rescan_modal_overlay').fadeIn(200);
+                        }
+                    });
+                });
+
+                // Close modal
+                $('#mwqs_rescan_modal_close, #mwqs_rescan_modal_overlay').on('click', function(e){
+                    if ( e.target === this ) $('#mwqs_rescan_modal_overlay').fadeOut(200);
+                });
+            });
+            </script>
+            <?php endif; ?>
+
             <?php if($page == 'myworks-wc-qbo-map' && $tab == 'product'){ ?>
             <?php if($variation != 1){ ?>
-        	  <div class="refresh g-d-o-btn">
-              <!-- Map > Product -->
-            	<a href="<?php echo esc_url(site_url('index.php?mw_qbo_sync_public_quick_refresh=1&data_type=product'));?>" id="mwqs_refresh_data_from_qbo">
-                <button title="Update products from QuickBooks to local database">Refresh QuickBooks Products</button>			
-              </a>
-            </div>
 			
-			<?php if($html_section=false):?>
-            <div class="aoutomated-outer g-d-o-btn">
+			<?php // Intentionally hidden. Was `if($html_section=false)` - an assignment, not a
+			// comparison, so it always evaluated false and PHPCS flagged
+			// Generic.CodeAnalysis.AssignmentInCondition. Kept as an explicit `false` so the
+			// markup stays available to re-enable rather than being deleted. Refs #419 ?>
+			<?php if(false):?>
+            <div class="aoutomated-outer g-d-o-btn" style="margin-right:20px;">
                 <div class="col col-m auto-map-btn">
                     <span  class="dropbtn col-m-btn">Automap Products <i class="fa fa-angle-down"></i></span>
                     <div class="dropdown-content">
@@ -146,7 +231,7 @@ $pv_tab = false;
             </div>
 			<?php endif;?>
 			
-			<div class="aoutomated-outer g-d-o-btn">
+			<div class="aoutomated-outer g-d-o-btn" style="margin-right:20px;">
 				<div class="col col-m auto-map-btn">
 					<span  class="dropbtn col-m-btn">Automap Products<i class="fa fa-angle-down"></i></span>
 					<div class="dropdown-content wqam_ndc">
@@ -200,15 +285,13 @@ $pv_tab = false;
             <?php } ?>
 
             <?php if($variation == 1){ ?>
-            <div class="refresh g-d-o-btn">
-              <!-- Map > Variation -->
-              <a href="<?php echo esc_url(site_url('index.php?mw_qbo_sync_public_quick_refresh=1&data_type=product&variation=1'));?>" id="mwqs_refresh_data_from_qbo">
-                <button title="Update variations from QuickBooks to local database">Refresh QuickBooks Products</button>     
-              </a>
-            </div>
-			
-			<?php if($html_section=false):?>
-            <div class="aoutomated-outer g-d-o-btn">
+
+			<?php // Intentionally hidden. Was `if($html_section=false)` - an assignment, not a
+			// comparison, so it always evaluated false and PHPCS flagged
+			// Generic.CodeAnalysis.AssignmentInCondition. Kept as an explicit `false` so the
+			// markup stays available to re-enable rather than being deleted. Refs #419 ?>
+			<?php if(false):?>
+            <div class="aoutomated-outer g-d-o-btn" style="margin-right:20px;">
               <div class="col col-m auto-map-btn">
                 <span  class="dropbtn col-m-btn">Automap Variations <i class="fa fa-angle-down"></i></span>
                   <div class="dropdown-content">
@@ -223,7 +306,7 @@ $pv_tab = false;
             </div>
 			<?php endif;?>
 			
-			<div class="aoutomated-outer g-d-o-btn">
+			<div class="aoutomated-outer g-d-o-btn" style="margin-right:20px;">
 				<div class="col col-m auto-map-btn">
 					<span  class="dropbtn col-m-btn">Automap Variations<i class="fa fa-angle-down"></i></span>
 					<div class="dropdown-content wqam_ndc">
@@ -276,15 +359,13 @@ $pv_tab = false;
             <?php } ?>
 
             <?php if($page == 'myworks-wc-qbo-map' && $tab == 'customer'){ ?>
-            <div class="refresh g-d-o-btn">
-              <!-- Map > Customer -->
-              <a href="<?php echo esc_url(site_url('index.php?mw_qbo_sync_public_quick_refresh=1&data_type=customer'));?>" id="mwqs_refresh_data_from_qbo">
-                <button title="Update customers from QuickBooks to local database">Refresh QuickBooks Customers</button>     
-              </a>
-            </div>
-			
-			<?php if($html_section=false):?>
-            <div class="aoutomated-outer g-d-o-btn">
+
+			<?php // Intentionally hidden. Was `if($html_section=false)` - an assignment, not a
+			// comparison, so it always evaluated false and PHPCS flagged
+			// Generic.CodeAnalysis.AssignmentInCondition. Kept as an explicit `false` so the
+			// markup stays available to re-enable rather than being deleted. Refs #419 ?>
+			<?php if(false):?>
+            <div class="aoutomated-outer g-d-o-btn" style="margin-right:20px;">
                 <div class="col col-m auto-map-btn">
                     <span  class="dropbtn col-m-btn">Automap Customers <i class="fa fa-angle-down"></i></span>
                     <div class="dropdown-content">
@@ -303,7 +384,7 @@ $pv_tab = false;
             </div>
 			<?php endif;?>
 			
-			 <div class="aoutomated-outer g-d-o-btn">
+			 <div class="aoutomated-outer g-d-o-btn" style="margin-right:20px;">
 				<div class="col col-m auto-map-btn">
 					<span  class="dropbtn col-m-btn">Automap Customers<i class="fa fa-angle-down"></i></span>
 					<div class="dropdown-content wqam_ndc">
@@ -354,13 +435,6 @@ $pv_tab = false;
             <?php } ?>
 			
 			<?php if($page == 'myworks-wc-qbo-map' && $tab == 'vendor' && $MSQS_QL->is_wq_vendor_pm_enable()){ ?>
-            <div class="refresh g-d-o-btn">
-              <!-- Map > Vendor -->
-              <a href="<?php echo esc_url(site_url('index.php?mw_qbo_sync_public_quick_refresh=1&data_type=vendor'));?>" id="mwqs_refresh_data_from_qbo">
-                <button title="Update vendors from QuickBooks to local database">Refresh Vendors</button>     
-              </a>
-            </div>
-
             <div class="aoutomated-outer g-d-o-btn">
                 <div class="col col-m auto-map-btn">
                     <span  class="dropbtn col-m-btn">Automap Vendors <i class="fa fa-angle-down"></i></span>
@@ -380,37 +454,7 @@ $pv_tab = false;
             </div>
             <?php } ?>
 
-            <?php if($page == 'myworks-wc-qbo-sync-settings'):?>
-            <div class="refresh g-d-o-btn">
-              <span id="mwqs_srqd_msg"></span>
-              <!-- Settings Page -->
-              <a href="javascript:void(0);" id="mwqs_refresh_data_from_qbo" class="mwqs_settings_refresh_qb_data">
-                <button disabled="disabled" id="mwqs_refresh_data_from_qbo_btn" title="Update data from QuickBooks to local database">Refresh QuickBooks Data</button>     
-              </a>
-              <?php wp_nonce_field( 'myworks_wc_qbo_sync_settings_refresh_qb_data', 'settings_refresh_qb_data' ); ?>
-            </div>
-            <?php endif;?>
 
-            <div class="guide-dropdown" style="position:static">
-               <span class="dropbtn">Need Help?  <i class="fa fa-angle-down"></i></span>
-               <div class="dropdown-content">
-                  <?php
-                  switch ($page) {
-                      case "myworks-wc-qbo-sync-settings":
-                          echo __mwqbo_settings_page_help(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
-                          break;
-                      case "myworks-wc-qbo-map":
-                          echo __mwqbo_map_page_help(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
-                          break;
-                      case "myworks-wc-qbo-push":
-                          echo __mwqbo_push_page_help(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
-                          break;                          
-                      default:
-                          echo __mwqbo_default_help(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
-                  }
-                  ?>
-             </div>
-          </div>
           
     
       </div>
@@ -514,7 +558,7 @@ function __mwqbo_map_page_guide(){
             </div>';
   }elseif($tab=='payment-method'){
     $HTML = '<div class="guide">
-            To map & configure WooCommerce payment gateways for when orders are synced to QuickBooks Online, turn the ‘Enable Payment Syncing’ switch on for each payment method you’d like to sync, and then select a label and a <strong>bank account</strong> for this payment method. This ensures that payments are deposited into the correct QuickBooks Online bank account when we sync orders over to QuickBooks Online.
+            To map & configure WooCommerce payment gateways for when orders are synced to QuickBooks Online, turn the \’Enable Payment Syncing\’ switch on for each payment method you\’d like to sync, and then select a label and a <strong>bank account</strong> for this payment method. This ensures that payments are deposited into the correct QuickBooks Online bank account when we sync orders over to QuickBooks Online.
             </div>
 			<div class="guide">
 			            Advanced options are available - click “Show Advanced Options” and hover over the question marks on the right for an explanation of each setting.

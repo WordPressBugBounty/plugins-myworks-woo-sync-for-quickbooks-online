@@ -386,7 +386,7 @@ class QuickBooks_Driver_Sql_Mysql extends QuickBooks_Driver_Sql
 			
 			//print($sql);
 			
-			trigger_error('Error Num.: ' . esc_html($errnum) . "\n" . 'Error Msg.:' . esc_html($errmsg) . "\n" . 'SQL: ' . esc_html($sql), E_USER_ERROR);
+			trigger_error('Error Num.: ' . esc_html($errnum) . "\n" . 'Error Msg.:' . esc_html($errmsg) . "\n" . 'SQL: ' . esc_html($sql), E_USER_ERROR); // phpcs:ignore QITStandard.PHP.DebugCode.DebugFunctionFound
 			return false;
 		}
 		

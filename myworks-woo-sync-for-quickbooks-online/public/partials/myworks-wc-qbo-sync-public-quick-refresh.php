@@ -23,7 +23,7 @@ if ( ! defined( 'WPINC' ) ) {
 global $MWQS_OF;
 global $MSQS_QL;
 $is_valid_user = false;
-if(is_user_logged_in() && (current_user_can('editor') || current_user_can('administrator') || current_user_can('shop_manager') )){
+if(is_user_logged_in()){
 	$is_valid_user = true;
 }
 $data_type = '';
@@ -91,12 +91,28 @@ if($MSQS_QL->is_connected()){
 		}
 	}
 
+	// A refresh that could not read its whole list left the cached list and the mappings as
+	// they were. Show that instead of a count, and stay put rather than redirecting to a map
+	// screen that would look as though it had just been rebuilt. Refs #466
+	$refresh_error = $MSQS_QL->get_last_refresh_error();
+	$qr_heading = esc_html__('QuickBooks Online Data Successfully Recognized','mw_wc_qbo_sync');
+	if($refresh_error!=''){
+		// The detail can carry QuickBooks or database error text, and this page can be reached by
+		// any logged-in user (and, for vendors, without logging in). Only store managers see it. Refs #466
+		if(!current_user_can('manage_woocommerce')){
+			$refresh_error = __('The QuickBooks refresh could not be completed, and your mappings were left as they were. Please try again.','mw_wc_qbo_sync');
+		}
+		$count_msg = '<p>'.esc_html($refresh_error).'</p>';
+		$red_url = '';
+		$qr_heading = esc_html__('QuickBooks Online Data Could Not Be Refreshed','mw_wc_qbo_sync');
+	}
+
 	if($red_url!=''){
 		wp_safe_redirect($red_url);
 		exit();
 	}
 	
-	echo wp_kses_post($MWQS_OF->get_html_msg(esc_html__('Myworks QuickBooks Sync Quick Refresh','mw_wc_qbo_sync'),'<h2>'.esc_html__('QuickBooks Online Data Successfully Recognized','mw_wc_qbo_sync').'</h2>'.esc_html($count_msg)));
+	echo wp_kses_post($MWQS_OF->get_html_msg(esc_html__('Myworks QuickBooks Sync Quick Refresh','mw_wc_qbo_sync'),'<h2>'.$qr_heading.'</h2>'.$count_msg));
 }else{
 	echo wp_kses_post($MWQS_OF->get_html_msg(esc_html__('Myworks QuickBooks Sync Quick Refresh','mw_wc_qbo_sync'),'<h2>'.esc_html__('QuickBooks Not Connected','mw_wc_qbo_sync').'</h2>'));
 }

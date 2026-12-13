@@ -23,13 +23,16 @@ if($include_this_function){
 				$item = new QuickBooks_IPP_Object_Item();
 
 				//08-05-2017
-				$name_replace_chars = array(':');
+				$name_replace_chars = array(':', "\t", "\n", "\r");
 				$name = $this->get_array_isset($product_data,'name','',true,100,false,$name_replace_chars);
 				$name_ori_pt = $this->get_array_isset($product_data,'name_ori_pt','',true,100,false,$name_replace_chars);
 				
 				//$name = $this->get_array_isset($product_data,'name','',true);
 				$sku = $this->get_array_isset($product_data,'_sku','',true,100);
-				
+				// Settings > Product can point the QuickBooks SKU at the WooCommerce MPN
+				// instead. Defaults to the SKU. Refs #464
+				$sku = $this->get_wc_product_push_sku($wc_product_id,$sku);
+
 				$_manage_stock = $this->get_array_isset($product_data,'_manage_stock','no',true);
 				$_downloadable = $this->get_array_isset($product_data,'_downloadable','no',true);
 				$_virtual = $this->get_array_isset($product_data,'_virtual','no',true);
@@ -297,7 +300,7 @@ if($include_this_function){
 					$this->save_log($log_title,$log_details,'Product',$log_status,true,'Add');
 					$this->add_qbo_item_obj_into_log_file(''.$sync_item.' Add',$product_data,$item,$this->get_IPP()->lastRequest(),$this->get_IPP()->lastResponse(),true);
 
-					$this->save_qbo_item_local($qbo_item_id,$name,$sku,$type);
+					$this->save_qbo_item_local( $qbo_item_id, $name, $sku, $type );
 					$this->save_item_map($wc_product_id,$qbo_item_id,false,$is_variation);
 					
 					#New

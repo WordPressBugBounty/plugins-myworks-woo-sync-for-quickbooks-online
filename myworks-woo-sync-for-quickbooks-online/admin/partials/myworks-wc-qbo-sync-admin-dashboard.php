@@ -101,17 +101,34 @@ if(isset($_GET['run_queue_sync'])){
 <div class="page_title">
 	<!-- <h3 title="<?php echo esc_attr($plugin_version);?>"><?php esc_html_e( 'Dashboard', 'mw_wc_qbo_sync' );?></h3> -->
 	<div class="dashboard_main_buttons">
-	<?php wp_nonce_field( 'myworks_wc_qbo_sync_clear_all_mappings', 'clear_all_mappings' ); ?>
-	<button title="<?php esc_attr_e( 'Clear all data from map tables', 'mw_wc_qbo_sync' );?>" id="mwqs_clear_all_mappings"><?php esc_html_e( 'Clear All Mappings', 'mw_wc_qbo_sync' );?></button>
-	&nbsp;
-
-	<a id="mwqs_refresh_data_from_qbo" target="_blank" href="<?php echo esc_url(site_url('index.php?mw_qbo_sync_public_quick_refresh=1'));?>">
-	<button title="<?php esc_attr_e( 'Refresh your sync to recognize the latest customers and products currently in QuickBooks.', 'mw_wc_qbo_sync' );?>"><?php esc_html_e( 'Refresh Customers & Products', 'mw_wc_qbo_sync' );?></button>
-	</a>
+		<input type="hidden" id="mwqs_db_rescan_nonce" value="<?php echo esc_attr( wp_create_nonce( 'mw_wc_qbo_sync_rescan_data' ) ); ?>">
+		<div class="aoutomated-outer g-d-o-btn" id="mwqs_db_rescan_dropdown_wrap" style="display:inline-block; vertical-align:middle;">
+			<div class="col col-m auto-map-btn">
+				<span class="dropbtn col-m-btn" id="mwqs_db_rescan_btn"><?php esc_html_e( 'Rescan QuickBooks Data', 'mw_wc_qbo_sync' ); ?> <i class="fa fa-angle-down"></i></span>
+				<div class="dropdown-content">
+					<ul class="guide-accordion">
+						<li><a href="javascript:void(0);" class="mwqs-db-rescan-item" data-type="qbo_products"><?php esc_html_e( 'Rescan Products', 'mw_wc_qbo_sync' ); ?></a></li>
+						<li><a href="javascript:void(0);" class="mwqs-db-rescan-item" data-type="qbo_customers"><?php esc_html_e( 'Rescan Customers', 'mw_wc_qbo_sync' ); ?></a></li>
+						<li><a href="javascript:void(0);" class="mwqs-db-rescan-item" data-type="qbo_data"><?php esc_html_e( 'Rescan Other Lists', 'mw_wc_qbo_sync' ); ?></a></li>
+					</ul>
+				</div>
+			</div>
+		</div>
 	<div id="mwqs_dashboard_ajax_loader"></div>
 	</div>
 </div>
 
+<!-- Rescan Data Result Modal (Dashboard) -->
+<div id="mwqs_db_rescan_modal_overlay" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.5); z-index:999999;">
+	<div id="mwqs_db_rescan_modal" style="position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); background:#fff; border-radius:6px; padding:30px 35px; min-width:280px; text-align:center; box-shadow:0 4px 20px rgba(0,0,0,0.3);">
+		<div id="mwqs_db_rescan_modal_icon" style="font-size:42px; color:#2196F3; margin-bottom:10px;">&#10003;</div>
+		<h3 style="margin:0 0 15px; color:#333; font-size:18px;" id="mwqs_db_rescan_modal_title"><?php esc_html_e( 'Rescan Complete!', 'mw_wc_qbo_sync' ); ?></h3>
+		<div id="mwqs_db_rescan_modal_body" style="font-size:15px; color:#555; line-height:1.8;"></div>
+		<button id="mwqs_db_rescan_modal_close" style="margin-top:20px; background:#017cb7; color:#fff; border:none; padding:10px 28px; border-radius:4px; font-size:14px; cursor:pointer;"><?php esc_html_e( 'OK', 'mw_wc_qbo_sync' ); ?></button>
+	</div>
+</div>
+
+<input type="hidden" id="mwqs_db_refresh_log_chart_nonce" value="<?php echo esc_attr( wp_create_nonce( 'mw_wc_qbo_sync_refresh_log_chart' ) ); ?>">
 <div id="mw_wc_qbo_sync_grph_div_new">
 <?php 
 // Allow script tags for chart functionality - this is trusted content from our own plugin
@@ -170,13 +187,13 @@ echo wp_kses($db_graph, $allowed_html);
          	<li>
 				<a>
 					<b>QuickBooks Customers</b>
-					<span class="right-btnn"><?php echo esc_html($MSQS_QL->get_array_isset($dashboard_status_data,'customer_synced',0));?></span>
+					<span class="right-btnn" id="mwqs_qbo_customer_count"><?php echo esc_html($MSQS_QL->get_array_isset($dashboard_status_data,'customer_synced',0));?></span>
 				</a>
 			</li>
          	<li>
 				<a>
 					<b>QuickBooks Products</b>
-					<span class="right-btnn"><?php echo esc_html($MSQS_QL->get_array_isset($dashboard_status_data,'product_synced',0));?></span>
+					<span class="right-btnn" id="mwqs_qbo_product_count"><?php echo esc_html($MSQS_QL->get_array_isset($dashboard_status_data,'product_synced',0));?></span>
 				</a>
 			</li>
 		 </ul>
@@ -295,6 +312,7 @@ function mw_wc_qbo_sync_refresh_log_chart(period){
 	var data = {
 		"action": 'mw_wc_qbo_sync_refresh_log_chart',
 		"period": period,
+		"refresh_log_chart_nonce": jQuery('#mwqs_db_refresh_log_chart_nonce').val(),
 	};
 	
 	jQuery('#mw_wc_qbo_sync_grph_div_new').css('opacity',0.6);
@@ -320,40 +338,75 @@ function mw_wc_qbo_sync_refresh_log_chart(period){
 }
 
 jQuery(document).ready(function($){
-	$('#mwqs_refresh_data_from_qbo').click(function(event){
-		if(!confirm('<?php echo esc_html__('This will update the data in our sync with the latest Customers & Products in your QuickBooks company. No data will be synced at this time.','mw_wc_qbo_sync')?>')){
-			event.preventDefault();
+	// Rescan Data dropdown (Dashboard) - opens on CSS hover
+	$('.mwqs-db-rescan-item').on('click', function(){
+		var type = $(this).data('type');
+
+		if ( type === 'wc_products' ) {
+			window.location.href = '<?php echo esc_url_raw( admin_url( 'admin.php?page=myworks-wc-qbo-map&tab=product' ) ); ?>';
+			return;
 		}
+		if ( type === 'wc_customers' ) {
+			window.location.href = '<?php echo esc_url_raw( admin_url( 'admin.php?page=myworks-wc-qbo-map&tab=customer' ) ); ?>';
+			return;
+		}
+
+		var $btn = $('#mwqs_db_rescan_btn');
+		var originalHtml = $btn.html();
+		$btn.html('<?php echo esc_js( __( 'Rescanning...', 'mw_wc_qbo_sync' ) ); ?> <span class="spinner is-active" style="float:none;margin:0 0 0 4px;vertical-align:middle;"></span>').prop('disabled', true);
+
+		jQuery.ajax({
+			type: 'POST',
+			url: ajaxurl,
+			data: {
+				action: 'mw_wc_qbo_sync_rescan_data',
+				rescan_nonce: $('#mwqs_db_rescan_nonce').val(),
+				rescan_type: type
+			},
+			success: function(response){
+				$btn.html(originalHtml).prop('disabled', false);
+				if ( response && response.success ) {
+					var data = response.data;
+					if ( data.redirect ) {
+						window.location.href = data.redirect;
+						return;
+					}
+					var msg = data.message || '';
+					// Update dashboard counts if available
+					if ( type === 'qbo_customers' ) {
+						var m = msg.match(/(\d+)/);
+						if ( m ) $('#mwqs_qbo_customer_count').text(m[1]);
+					}
+					if ( type === 'qbo_products' ) {
+						var m = msg.match(/(\d+)/);
+						if ( m ) $('#mwqs_qbo_product_count').text(m[1]);
+					}
+					$('#mwqs_db_rescan_modal_icon').html('&#10003;').css('color','#2196F3');
+					$('#mwqs_db_rescan_modal_title').text('<?php echo esc_js( __( 'Rescan Complete!', 'mw_wc_qbo_sync' ) ); ?>');
+					$('#mwqs_db_rescan_modal_body').html(msg);
+					$('#mwqs_db_rescan_modal_overlay').fadeIn(200);
+					if ( data.reload ) {
+						setTimeout(function(){ location.reload(); }, 1500);
+					}
+				} else {
+					var errMsg = (response && response.data && response.data.message) ? response.data.message : '<?php echo esc_js( __( 'An error occurred. Please try again.', 'mw_wc_qbo_sync' ) ); ?>';
+					$('#mwqs_db_rescan_modal_icon').html('&#10007;').css('color','#e53935');
+					$('#mwqs_db_rescan_modal_title').text('<?php echo esc_js( __( 'Rescan Failed', 'mw_wc_qbo_sync' ) ); ?>');
+					$('#mwqs_db_rescan_modal_body').html(errMsg);
+					$('#mwqs_db_rescan_modal_overlay').fadeIn(200);
+				}
+			},
+			error: function(){
+				$btn.html(originalHtml).prop('disabled', false);
+				$('#mwqs_db_rescan_modal_icon').html('&#10007;').css('color','#e53935');
+				$('#mwqs_db_rescan_modal_title').text('<?php echo esc_js( __( 'Rescan Failed', 'mw_wc_qbo_sync' ) ); ?>');
+				$('#mwqs_db_rescan_modal_body').html('<?php echo esc_js( __( 'An error occurred. Please try again.', 'mw_wc_qbo_sync' ) ); ?>');
+				$('#mwqs_db_rescan_modal_overlay').fadeIn(200);
+			}
+		});
 	});
-	$('#mwqs_clear_all_mappings').click(function(){
-		if(confirm('<?php echo esc_html__('Are you sure you want to clear your mappings?','mw_wc_qbo_sync')?>')){
-			var loading_msg = 'Loading...';
-			jQuery('#mwqs_dashboard_ajax_loader').html(loading_msg);
-			var data = {
-				"action": 'mw_wc_qbo_sync_clear_all_mappings',
-				"clear_all_mappings": jQuery('#clear_all_mappings').val(),
-			};
-			jQuery.ajax({
-			   type: "POST",
-			   url: ajaxurl,
-			   data: data,
-			   cache:  false ,
-			   //datatype: "json",
-			   success: function(result){
-				   if(result!=0 && result!=''){
-					 //alert('Success');
-					 jQuery('#mwqs_dashboard_ajax_loader').html('Success!');
-				   }else{
-					 //alert('Error!');
-					jQuery('#mwqs_dashboard_ajax_loader').html('Error!');
-				   }				  
-			   },
-			   error: function(result) {  
-					//alert('Error!');
-					jQuery('#mwqs_dashboard_ajax_loader').html('Error!');
-			   }
-			});
-		}
+	$('#mwqs_db_rescan_modal_close, #mwqs_db_rescan_modal_overlay').on('click', function(e){
+		if(e.target === this) $('#mwqs_db_rescan_modal_overlay').fadeOut(200);
 	});
 	
 	jQuery('#qcpp_btn_id').click(function(){

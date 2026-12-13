@@ -1,5 +1,9 @@
 <?php
 
+if ( ! defined( 'ABSPATH' ) ) {
+	exit; // Exit if accessed directly.
+}
+
 /**
  * Fired during plugin activation
  *
@@ -21,11 +25,35 @@
  * @author     My Works <support@myworks.design>
  */
 
-if( !defined( "QUICKBOOKS_BASEDIR" )){	
+if( !defined( "QUICKBOOKS_BASEDIR" )){
 	require_once plugin_dir_path( __FILE__ ) . 'lib/quickbooks-lib/QuickBooks.php';
 }
 
+require_once plugin_dir_path( __FILE__ ) . 'sync-functions/helpers/ValidateOrderLineItems.php';
+
 class MyWorks_WC_QBO_Sync_QBO_Lib {
+	/**
+	 * True only while a pull is writing a product through the WooCommerce CRUD.
+	 *
+	 * Static because the product-save hooks run on the admin class, which holds its own
+	 * instance of this one. See set_wc_product_mpn() and mw_qbo_wc_product_save(). Refs #464
+	 *
+	 * @var bool
+	 */
+	public static $mw_qbo_sync_pull_writing_product = false;
+
+	/**
+	 * Variable parents a pull has queued for WooCommerce's deferred sync.
+	 *
+	 * Saving a variation calls maybe_defer_product_sync(), which queues the parent, and
+	 * WooCommerce syncs it on 'shutdown' - by which time the flag above is long cleared, so
+	 * the parent's own save() would reach the push hooks. The ids stay suppressed for the
+	 * rest of the request: a pull is not also an admin edit of the same product. Refs #464
+	 *
+	 * @var int[]
+	 */
+	public static $mw_qbo_sync_pull_deferred_parents = array();
+
 	protected $Context;
 	protected $realm;
 
@@ -35,13 +63,55 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 	protected $is_connected;
 
 	protected $mw_wc_qbo_sync_plugin_options = [];
+
+	/**
+	 * #401 item 4: request-scoped cache of the options bundle, shared across QBO_Lib
+	 * instances so repeated construction doesn't re-query wp_options. Flushed on any
+	 * mw_wc_qbo_sync_* option write so reconstructing QBO_Lib still yields fresh values.
+	 *
+	 * @var array|null
+	 */
+	protected static $mw_wc_qbo_sync_options_cache = null;
+
+	/**
+	 * Whether the option-cache flush hooks have been registered this request.
+	 *
+	 * @var bool
+	 */
+	protected static $mw_wc_qbo_sync_options_cache_hooked = false;
+
 	protected $qbo_company_preferences = false;
 	protected $qbo_company_info = false;
 	var $qbo_query_limit = 1000;
 
+	// Why a refresh stopped during this request, for the screen that asked for it. Set only on
+	// failure and never cleared, so a caller that refreshes customers and then products in one
+	// request still sees the customer failure. Refs #466
+	var $last_refresh_error = '';
+
+	// Set by the save_all_* list readers: true when the last one could not read its whole
+	// list. Reset at the start of each of them, so it describes that call only. Refs #466
+	var $last_list_read_failed = false;
+
 	protected $quickbooks_connection_dashboard_url='https://app.myworks.software';
 	public $mwqbosession = null;
-	
+
+	/** Failures accumulated during the current get_wc_order_details_from_order() call. */
+	public $line_item_failures = array();
+
+	/** Per-instance cache for Map > Rules lookups (loaded once per order sync). */
+	protected $_line_item_rules_cache = null;
+
+	/**
+	 * Per-order accumulator for the first non-empty dimension/location id encountered during
+	 * line-item / shipping / coupon / fee resolution. Used at sync time to populate
+	 * setDepartmentRef on the transaction header for non-IES (Plus/Advanced) companies with
+	 * TrackDepartments enabled — QBO API only accepts Department at the transaction level for
+	 * Invoice/SalesReceipt/Estimate/RefundReceipt. Reset per order in
+	 * get_wc_order_details_from_order().
+	 */
+	protected $_first_txn_dimension_id = '';
+
 	public function __construct($queue_conn=false,$oauth2_refresh=false,$lite_connection=true, $connection_page=false){
 		/**/
 		if($this->use_php_session()){
@@ -72,22 +142,41 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			}
 		}
 		#$this->_p($this->mw_wc_qbo_sync_plugin_options);
+		# This constructor runs on every wp-admin request (see the admin class
+		# constructor) and on front-end requests that touch a sync hook, so when QBO
+		# or the dashboard is unreachable it is what takes the store down. While a
+		# breaker is open we stay local for the calls that target that service.
+		#
+		# The two services are tracked separately on purpose: the dashboard going
+		# down says nothing about Intuit, and credentials are cached locally for
+		# seven days, so a dash outage must not suppress a healthy QBO connection.
+		# Refs #425.
 		$check_oauth2_refresh = false;
 		if(($queue_conn || !$this->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')) && ($oauth2_refresh || ($this->Context=='' && $this->realm==''))){
-			if($this->check_oauth2_refresh()){
-				$check_oauth2_refresh = true;				
+			if(!$this->api_breaker_open('dash',$connection_page) && $this->check_oauth2_refresh()){
+				$check_oauth2_refresh = true;
 				$this->refresh_server_oauth2_connection();
 			}
 			$this->creds(false,$check_oauth2_refresh);
-			$this->connect($lite_connection,$connection_page);
-		}
-		
-		if($this->is_connected() && !$this->qbo_company_preferences){
-			$this->get_qbo_company_preferences();
+			# A lite connect is local-only: it loads stored creds and builds the IPP
+			# context without a single HTTP call, so is_connected() keeps reporting
+			# the last known good state instead of a misleading "Not Connected".
+			$lite = $this->api_breaker_open('qbo',$connection_page)?true:$lite_connection;
+			$this->connect($lite,$connection_page);
 		}
 
-		if($this->is_connected() && !$this->qbo_company_info){
-			$this->set_qbo_company_info();
+		# Re-read the breaker rather than reusing a reading taken at the top of this
+		# method: creds() and connect() above can trip it themselves, and on a cold
+		# preferences/company-info cache a stale "closed" reading stacks two more
+		# timeouts onto this same page render.
+		if(!$this->api_breaker_open('qbo',$connection_page)){
+			if($this->is_connected() && !$this->qbo_company_preferences){
+				$this->get_qbo_company_preferences();
+			}
+
+			if($this->is_connected() && !$this->qbo_company_info){
+				$this->set_qbo_company_info();
+			}
 		}
 
 	}
@@ -550,6 +639,30 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$value = $refund->{"get_$prop"}('edit');
 				$legacy_meta[ $meta_key ] = $value;
 			}
+
+			// Extract financial totals from the refund itself before switching to the
+			// parent order. Without this, _order_shipping and _order_shipping_tax would
+			// return the parent order's full amounts instead of the partial refund amounts.
+			$refund_financial_props = array(
+				'_order_currency'     => 'currency',
+				'_cart_discount'      => 'discount_total',
+				'_cart_discount_tax'  => 'discount_tax',
+				'_order_shipping'     => 'shipping_total',
+				'_order_shipping_tax' => 'shipping_tax',
+				'_order_tax'          => 'cart_tax',
+				'_order_total'        => 'total',
+				'_order_version'      => 'version',
+				'_prices_include_tax' => 'prices_include_tax',
+			);
+			foreach ($refund_financial_props as $meta_key => $prop) {
+				$value = $refund->{"get_$prop"}('edit');
+				$value = is_string($value) ? wp_slash($value) : $value;
+				if ('prices_include_tax' === $prop) {
+					$value = $value ? 'yes' : 'no';
+				}
+				$legacy_meta[ $meta_key ] = $value;
+			}
+
 			$order_id = $order->get_parent_id();
 			$order = wc_get_order($order_id);
 		}
@@ -649,6 +762,10 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		}
 
 		foreach ($legacy_meta_key_to_props as $meta_key => $prop) {
+			// Skip financial keys already set from a refund order above.
+			if (array_key_exists($meta_key, $legacy_meta)) {
+				continue;
+			}
 			$value = $order->{"get_$prop"}('edit');
 			$value = is_string($value) ? wp_slash($value) : $value;
 
@@ -791,13 +908,27 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 	 * @return string Order status
 	 */
 	private function get_hpos_order_status($order) {
-		// For HPOS mode, $order is WC_Order object
-		if ($this->is_hpos_enabled() && method_exists($order, 'get_status')) {
-			return $order->get_status();
+		// Decided by the object we were handed rather than by the HPOS setting:
+		// callers pass a WC_Order even with HPOS off, and reading ->post_status off
+		// one goes through WooCommerce's legacy __get(), which raises a
+		// wc_doing_it_wrong notice.
+		//
+		// Callers compare the result against the post_status form - 'wc-refunded'
+		// at lines 11517, 11781 and 11842, 'wc-completed' at 8200 - so the prefix
+		// has to be preserved. get_status() drops it, hence the conversion. Statuses
+		// that are not order statuses ('trash', 'draft', 'auto-draft', checked at
+		// 8196) carry no prefix in post_status either, so they pass through as-is.
+		if (method_exists($order, 'get_status')) {
+			$status = $order->get_status();
+
+			return ( function_exists('wc_is_order_status') && wc_is_order_status('wc-'.$status) )
+				? 'wc-'.$status
+				: $status;
 		}
-		
-		// For non-HPOS mode, $order is WP_Post object
-		if (isset($order->post_status)) {
+
+		// For non-HPOS mode, $order is WP_Post object. property_exists rather than
+		// isset so a WC_Order can never reach this branch via __isset().
+		if (property_exists($order, 'post_status')) {
 			return $order->post_status;
 		}
 		
@@ -812,7 +943,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 	 */
 	private function get_order_by_number_hpos($order_number) {
 		// Handle sequential order numbers plugin
-		if($this->is_plugin_active('woocommerce-sequential-order-numbers-pro','') && $this->option_checked('mw_wc_qbo_sync_compt_p_wsnop')) {
+		if($this->is_plugin_active('woocommerce-sequential-order-numbers-pro','') && $this->is_wc_custom_order_number_enabled()) {
 			$onk_f = $this->get_woo_ord_number_key_field();
 			$orders = wc_get_orders(array(
 				'meta_query' => array(
@@ -829,7 +960,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		}
 		
 		// Handle custom order numbers plugin
-		if($this->is_plugin_active('custom-order-numbers-for-woocommerce') && $this->option_checked('mw_wc_qbo_sync_compt_p_wsnop')) {
+		if($this->is_plugin_active('custom-order-numbers-for-woocommerce') && $this->is_wc_custom_order_number_enabled()) {
 			$meta_keys = array('_alg_wc_full_custom_order_number', '_alg_wc_custom_order_number');
 			foreach($meta_keys as $meta_key) {
 				$orders = wc_get_orders(array(
@@ -851,7 +982,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		}
 		
 		// Handle custom meta key
-		if(!empty($this->get_option('mw_wc_qbo_sync_compt_p_wconmkn')) && $this->option_checked('mw_wc_qbo_sync_compt_p_wsnop')) {
+		if(!empty($this->get_option('mw_wc_qbo_sync_compt_p_wconmkn')) && $this->is_wc_custom_order_number_enabled()) {
 			$wconmkn_key = $this->get_option('mw_wc_qbo_sync_compt_p_wconmkn');
 			$orders = wc_get_orders(array(
 				'meta_query' => array(
@@ -891,14 +1022,14 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		// Legacy implementation for traditional post-based orders
 		global $wpdb;
 		
-		if($this->is_plugin_active('woocommerce-sequential-order-numbers-pro','') && $this->option_checked('mw_wc_qbo_sync_compt_p_wsnop')) {
+		if($this->is_plugin_active('woocommerce-sequential-order-numbers-pro','') && $this->is_wc_custom_order_number_enabled()) {
 			$onk_f = $this->get_woo_ord_number_key_field();
 			$posts_table = esc_sql($wpdb->posts);
 			$postmeta_table = esc_sql($wpdb->postmeta);
 			$akd = $this->get_row($wpdb->prepare("SELECT p.ID FROM `{$posts_table}` p, `{$postmeta_table}` pm WHERE pm.meta_key = %s AND pm.meta_value = %s AND pm.post_id = p.ID AND p.post_type = 'shop_order'", $onk_f, $order_number)); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table names safely escaped with esc_sql() above
 			return $this->get_order_id_from_sql_result($akd);
 		}else{
-			if($this->is_plugin_active('custom-order-numbers-for-woocommerce') && $this->option_checked('mw_wc_qbo_sync_compt_p_wsnop')){
+			if($this->is_plugin_active('custom-order-numbers-for-woocommerce') && $this->is_wc_custom_order_number_enabled()){
 				$posts_table = esc_sql($wpdb->posts);
 				$postmeta_table = esc_sql($wpdb->postmeta);
 				$akd = $this->get_row($wpdb->prepare("SELECT p.ID FROM `{$posts_table}` p, `{$postmeta_table}` pm WHERE pm.meta_key = '_alg_wc_full_custom_order_number' AND pm.meta_value = %s AND pm.post_id = p.ID AND p.post_type = 'shop_order'", $order_number)); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table names safely escaped with esc_sql() above
@@ -910,7 +1041,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 					return $this->get_order_id_from_sql_result($akd);
 				}
 				return $this->get_order_id_from_sql_result($akd);
-			}elseif(!empty($this->get_option('mw_wc_qbo_sync_compt_p_wconmkn')) && $this->option_checked('mw_wc_qbo_sync_compt_p_wsnop')){
+			}elseif(!empty($this->get_option('mw_wc_qbo_sync_compt_p_wconmkn')) && $this->is_wc_custom_order_number_enabled()){
 				$wconmkn_key = $this->get_option('mw_wc_qbo_sync_compt_p_wconmkn');
 				$posts_table = esc_sql($wpdb->posts);
 			$postmeta_table = esc_sql($wpdb->postmeta);
@@ -930,12 +1061,26 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 	
 	/**
 	 * Helper to extract order ID from SQL result
-	 * @param string $sql
+	 *
+	 * @param string|array|null $sql SQL string, an already-fetched row, or null when nothing matched.
 	 * @return int
 	 */
-	private function get_order_id_from_sql_result($sql) {
-		$wc_ord_data = $this->get_row($sql);
-		return (is_array($wc_ord_data) && !empty($wc_ord_data)) ? (int) $wc_ord_data['ID'] : 0;
+	private function get_order_id_from_sql_result( $sql ) {
+		// Every branch of get_order_by_number_legacy() passes the row it already fetched, not the
+		// query. Feeding that back through get_row() re-ran the lookup on the row itself: on PHP 7
+		// trim( array ) warned and yielded 0, so the legacy DocNumber lookup silently never
+		// matched; on PHP 8 it is a fatal TypeError. It stayed hidden because the payment pull
+		// only reached this path when the Invoice-Id lookup returned 0, which the dropped
+		// meta_query meant it never did. Accept either an SQL string or a fetched row. Refs #428
+		// A lookup that matched nothing passes null; get_row() would trim( null ), a deprecation on PHP 8.1+.
+		if ( is_array( $sql ) ) {
+			$wc_ord_data = $sql;
+		} elseif ( is_string( $sql ) && '' !== $sql ) {
+			$wc_ord_data = $this->get_row( $sql );
+		} else {
+			return 0;
+		}
+		return ( is_array( $wc_ord_data ) && ! empty( $wc_ord_data ) ) ? (int) $wc_ord_data['ID'] : 0;
 	}
 	
 	private function test_debug_function(){
@@ -963,7 +1108,9 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			return false;
 		}
 		
-		$this->wc_session_includes();
+		if(!$this->wc_session_includes()){
+			return false;
+		}
 		$session_class = 'MyWorks_WC_QBO_Sync_QBO_Lib_Session_Handler';
 		if ( is_null( $this->mwqbosession ) || ! $this->mwqbosession instanceof $session_class ) {
 			$this->mwqbosession = new $session_class();
@@ -973,10 +1120,17 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 	
 	public function wc_session_includes(){
 		if ( ! class_exists( 'WC_Session' ) ) {
+			// WC_ABSPATH is undefined when WooCommerce failed to load this request
+			// (mid-upgrade file swap or broken WC install) - bail instead of fataling,
+			// and skip the session handler too since it extends WC_Session.
+			if ( ! defined( 'WC_ABSPATH' ) || ! file_exists( WC_ABSPATH . 'includes/abstracts/abstract-wc-session.php' ) ) {
+				return false;
+			}
 			require_once WC_ABSPATH . 'includes/abstracts/abstract-wc-session.php';
 		}
-		
+
 		require_once plugin_dir_path( __FILE__ ) . 'lib/session-handler.php';
+		return true;
 	}
 	
 	public function use_php_session(){
@@ -1050,6 +1204,18 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 	}
 	
 	public function set_plugin_options(){
+		// #401 item 4: serve the options bundle from a request-scoped static cache so repeated
+		// QBO_Lib construction (admin ctor, mw_wc_qbo_init, queue execute, ...) does not re-query
+		// wp_options each time. The cache is flushed on any mw_wc_qbo_sync_* option write, so the
+		// existing "construct a fresh QBO_Lib to pick up an option change" behavior is preserved.
+		self::mw_wc_qbo_sync_register_options_cache_flush();
+		if ( self::$mw_wc_qbo_sync_options_cache === null ) {
+			self::$mw_wc_qbo_sync_options_cache = $this->mw_wc_qbo_sync_query_plugin_options();
+		}
+		$this->mw_wc_qbo_sync_plugin_options = self::$mw_wc_qbo_sync_options_cache;
+	}
+
+	protected function mw_wc_qbo_sync_query_plugin_options(){
 		global $wpdb;
 		$option_arr = array();
 		#New
@@ -1058,7 +1224,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			#"'mw_wc_qbo_sync_localkey'",
 			"'mw_wc_qbo_sync_app_data_new_qbo_preferences_object'",
 			"'mw_wc_qbo_sync_app_data_new_qbo_companyinfo_object'",
-			
+
 			"'mw_wc_qbo_sync_app_data_new_qbo_classes'",
 			"'mw_wc_qbo_sync_app_data_new_qbo_paymentmethods'",
 			"'mw_wc_qbo_sync_app_data_new_qbo_terms'",
@@ -1067,25 +1233,43 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			"'mw_wc_qbo_sync_app_data_new_qbo_customertypes'",
 			"'mw_wc_qbo_sync_app_data_new_qbo_vendors'",
 			"'mw_wc_qbo_sync_app_data_new_qbo_accounts'",
-			"'mw_wc_qbo_sync_app_data_new_qbo_categories'",			
+			"'mw_wc_qbo_sync_app_data_new_qbo_categories'",
 		);
 
 		$placeholders = implode(',', array_fill(0, count($ignore_opts), '%s'));
 		$table = esc_sql($wpdb->options);
-		if (strpos($wpdb->options, $wpdb->prefix) === 0 || $wpdb->options === $wpdb->options) {
+		$option_data = array();
+		if (strpos($wpdb->options, $wpdb->prefix) === 0) {
 			$like_value = $wpdb->esc_like('mw_wc_qbo_sync') . '%';
 			$params = array_merge(array($like_value), array_map('trim', array_map(function($opt) { return trim($opt, "'"); }, $ignore_opts)));
+			// Read directly via $wpdb (not $this->get_data) so this per-request options load
+			// does not trigger the lazy big-select/sql_mode session tweak on plain front-end
+			// requests — it needs neither, and gating it here preserves the #401 item 1 win.
 			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name and placeholders safely escaped/constructed above
-			$option_data = $this->get_data($wpdb->prepare("SELECT * FROM `{$table}` WHERE `option_name` LIKE %s AND `option_name` NOT IN ({$placeholders})", $params));
-		} else {
-			$option_data = array();
+			$option_data = $wpdb->get_results($wpdb->prepare("SELECT * FROM `{$table}` WHERE `option_name` LIKE %s AND `option_name` NOT IN ({$placeholders})", $params), ARRAY_A);
 		}
 		if(is_array($option_data) && !empty($option_data)){
 			foreach($option_data as $Option){
 				$option_arr[$Option['option_name']] = $Option['option_value'];
 			}
 		}
-		$this->mw_wc_qbo_sync_plugin_options = $option_arr;
+		return $option_arr;
+	}
+
+	protected static function mw_wc_qbo_sync_register_options_cache_flush(){
+		if ( self::$mw_wc_qbo_sync_options_cache_hooked ) {
+			return;
+		}
+		self::$mw_wc_qbo_sync_options_cache_hooked = true;
+		add_action( 'added_option',   array( __CLASS__, 'mw_wc_qbo_sync_flush_options_cache_on_write' ), 10, 1 );
+		add_action( 'updated_option', array( __CLASS__, 'mw_wc_qbo_sync_flush_options_cache_on_write' ), 10, 1 );
+		add_action( 'deleted_option', array( __CLASS__, 'mw_wc_qbo_sync_flush_options_cache_on_write' ), 10, 1 );
+	}
+
+	public static function mw_wc_qbo_sync_flush_options_cache_on_write( $option ) {
+		if ( is_string( $option ) && strpos( $option, 'mw_wc_qbo_sync' ) === 0 ) {
+			self::$mw_wc_qbo_sync_options_cache = null;
+		}
 	}
 
 	public function qbo_clear_braces($resp){
@@ -1196,8 +1380,74 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		return $options;
 	}
 
+	public function get_non_inventory_product_dropdown_list($s_val='',$realtime=false,$sku=false){
+		$options = '';
+		if($this->is_connected() && $realtime){
+			$up_check_disabled = true;
+			
+			$Context = $this->Context;
+			$realm = $this->realm;
+
+			$ItemService = new QuickBooks_IPP_Service_Term();
+			$qboMaxLimit = $this->qbo_query_limit;
+			$totalCount = $ItemService->query($Context, $realm, "SELECT COUNT(*)  FROM Item WHERE Type IN ('NonInventory') ");
+			$batchCount =  ($qboMaxLimit >= $totalCount) ? 1 : ceil($totalCount / $qboMaxLimit);
+			for ($i=0; $i<$batchCount; $i++) {
+				$startPos = $i*$qboMaxLimit;
+				$items = $ItemService->query($Context, $realm, "SELECT Id , Name FROM Item WHERE Type IN ('NonInventory') ORDER BY Name ASC STARTPOSITION $startPos MaxResults $qboMaxLimit ");
+				if($items && !empty($items)){
+					foreach($items as $Item){
+						if($up_check_disabled || $Item->countUnitPrice()){
+							$item_id = $this->qbo_clear_braces($Item->getId());
+							$selected = '';
+							if($s_val==$item_id){
+								$selected = ' selected="selected" ';
+							}
+							$options.= '<option '.$selected.' value="'.esc_attr($item_id).'">'.$this->escape($Item->getName()).'</option>';
+						}
+					}
+				}
+			}
+		}else{
+			global $wpdb;
+			if($sku){				
+				$kv_arr = array();
+				$op_fields = "itemid,name,sku";
+				$op_data = $this->get_tbl($wpdb->prefix.'mw_wc_qbo_sync_qbo_items',$op_fields,'','name ASC');
+				if(is_array($op_data) && !empty($op_data)){
+					foreach ($op_data as $key => $value) {
+
+						if(!empty($value['product_type']) && ($value['product_type'] != 'NonInventory')) {
+							continue;
+						}
+
+						$ov_str = (!empty($value['name']))?$value['name']:$value['sku'];
+
+						if(!empty($value['name']) && !empty($value['sku'])){
+							$ov_str .= '- SKU: '.$value['sku'];
+						}
+
+						if(!empty($ov_str)){
+							$ov_str = stripslashes($ov_str);
+						}
+
+						$kv_arr[$value['itemid']] = $ov_str;
+					}
+
+					$options.= $this->only_option($s_val,$kv_arr,'','',true);
+				}
+
+			}else{
+				$options.= $this->option_html($s_val, $wpdb->prefix.'mw_wc_qbo_sync_qbo_items','itemid','name',"product_type = 'NonInventory'",'name ASC','',true);
+			}			
+
+		}
+		return $options;
+	}
+
 	public function save_all_terms(){
 		if($this->is_connected()){
+			$this->last_list_read_failed = false;
             $Context = $this->Context;
             $realm = $this->realm;
 
@@ -1205,7 +1455,16 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
             $qboMaxLimit = $this->qbo_query_limit;
 
             $totalCount = $TermService->query($Context, $realm, "SELECT COUNT(*)  FROM Term WHERE Active = true ");
+
             $batchCount =  ($qboMaxLimit >= $totalCount) ? 1 : ceil($totalCount / $qboMaxLimit);
+
+            // A failed query returns false, and (1000 >= false) is true, so a count lost to a
+            // timeout used to cap this read at a single page of 1000. Nothing is read at all
+            // instead, which leaves the stored list alone. Refs #466
+            if($totalCount === false){
+                $this->last_list_read_failed = true;
+                $batchCount = 0;
+            }
 
             $allTerms = [];
 
@@ -1213,7 +1472,17 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
                 $startPos = $i*$qboMaxLimit;
                 $terms = $TermService->query($Context, $realm, "SELECT Id, Name FROM Term WHERE Active = true ORDER BY Name ASC STARTPOSITION $startPos MaxResults $qboMaxLimit ");
 
-                if($terms && !empty($terms)){
+
+                // false is a failed request; an empty array is a page that genuinely holds nothing.
+                // Dropping what was read so far stops a short list being stored over the good one,
+                // because the step that stores it is guarded on this being non-empty. Refs #466
+                if($terms === false){
+                    $this->last_list_read_failed = true;
+                    $allTerms = array();
+                    break;
+                }
+
+                if(!empty($terms)){
                     foreach($terms as $Term){
                         $allTerms[] = [
                             'id' => $this->qbo_clear_braces($Term->getId()),
@@ -1227,6 +1496,11 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
                 $saveData = serialize($allTerms);
                 update_option('mw_wc_qbo_sync_app_data_new_qbo_terms',$saveData,false);
                 return true;
+            }elseif(!$this->last_list_read_failed){
+                // Read in full and genuinely empty. The Rescan and Refresh handlers no longer clear the
+                // list before reading it, so without this, entries deleted or made inactive in
+                // QuickBooks would stay in the dropdowns. Refs #466
+                update_option('mw_wc_qbo_sync_app_data_new_qbo_terms','',false);
             }
         }
 
@@ -1290,8 +1564,14 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				if($this->get_option('mw_wc_qbo_sync_app_setting_qbo_terms_data_fetched') != 'true'){
 					# Fetch and save new QBO terms into DB
 					$this->save_all_terms();
-					update_option('mw_wc_qbo_sync_app_setting_qbo_terms_data_fetched','true',false);
-					$this->mw_wc_qbo_sync_plugin_options['mw_wc_qbo_sync_app_setting_qbo_terms_data_fetched'] = 'true';
+
+					// Stamped only when the list was actually read. It used to be stamped either way,
+					// so one failed read left this branch permanently skipped and the dropdown empty
+					// for good. An empty list from a successful read still counts. Refs #466
+					if(!$this->list_read_failed()){
+						update_option('mw_wc_qbo_sync_app_setting_qbo_terms_data_fetched','true',false);
+						$this->mw_wc_qbo_sync_plugin_options['mw_wc_qbo_sync_app_setting_qbo_terms_data_fetched'] = 'true';
+					}
 				}
 
 				# New - QBO Local Data Support
@@ -1331,6 +1611,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 
 	public function save_all_vendors(){        
 		if($this->is_connected()){
+			$this->last_list_read_failed = false;
 			$Context = $this->Context;
 			$realm = $this->realm;
 
@@ -1338,7 +1619,16 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			$qboMaxLimit = $this->qbo_query_limit;
 
 			$totalCount = $VendorService->query($Context, $realm, "SELECT COUNT(*)  FROM Vendor WHERE Active = true ");
+
 			$batchCount =  ($qboMaxLimit >= $totalCount) ? 1 : ceil($totalCount / $qboMaxLimit);
+
+			// A failed query returns false, and (1000 >= false) is true, so a count lost to a
+			// timeout used to cap this read at a single page of 1000. Nothing is read at all
+			// instead, which leaves the stored list alone. Refs #466
+			if($totalCount === false){
+				$this->last_list_read_failed = true;
+				$batchCount = 0;
+			}
 
 			$allVendors = [];
 
@@ -1346,7 +1636,17 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$startPos = $i*$qboMaxLimit;
 				$vendors = $VendorService->query($Context, $realm, "SELECT Id, DisplayName FROM Vendor WHERE Active = true ORDER BY DisplayName ASC STARTPOSITION $startPos MaxResults $qboMaxLimit ");
 
-				if($vendors && !empty($vendors)){
+
+				// false is a failed request; an empty array is a page that genuinely holds nothing.
+				// Dropping what was read so far stops a short list being stored over the good one,
+				// because the step that stores it is guarded on this being non-empty. Refs #466
+				if($vendors === false){
+					$this->last_list_read_failed = true;
+					$allVendors = array();
+					break;
+				}
+
+				if(!empty($vendors)){
 					foreach($vendors as $Vendor){
 						$allVendors[] = [
 							'id' => $this->qbo_clear_braces($Vendor->getId()),
@@ -1360,6 +1660,11 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$saveData = serialize($allVendors);
 				update_option('mw_wc_qbo_sync_app_data_new_qbo_vendors',$saveData,false);
 				return true;
+			}elseif(!$this->last_list_read_failed){
+				// Read in full and genuinely empty. The Rescan and Refresh handlers no longer clear the
+				// list before reading it, so without this, entries deleted or made inactive in
+				// QuickBooks would stay in the dropdowns. Refs #466
+				update_option('mw_wc_qbo_sync_app_data_new_qbo_vendors','',false);
 			}
 		}
 
@@ -1430,6 +1735,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 
 	public function save_all_taxcodes(){        
 		if($this->is_connected()){
+			$this->last_list_read_failed = false;
 			$Context = $this->Context;
 			$realm = $this->realm;
 
@@ -1437,7 +1743,16 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			$qboMaxLimit = $this->qbo_query_limit;
 
 			$totalCount = $TaxCodeService->query($Context, $realm, "SELECT COUNT(*)  FROM TaxCode WHERE Active = true ");
+
 			$batchCount =  ($qboMaxLimit >= $totalCount) ? 1 : ceil($totalCount / $qboMaxLimit);
+
+			// A failed query returns false, and (1000 >= false) is true, so a count lost to a
+			// timeout used to cap this read at a single page of 1000. Nothing is read at all
+			// instead, which leaves the stored list alone. Refs #466
+			if($totalCount === false){
+				$this->last_list_read_failed = true;
+				$batchCount = 0;
+			}
 
 			$allTaxCodes = [];
 
@@ -1445,7 +1760,17 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$startPos = $i*$qboMaxLimit;
 				$taxcodes = $TaxCodeService->query($Context, $realm, "SELECT Id, Name FROM TaxCode WHERE Active = true ORDER BY Name ASC STARTPOSITION $startPos MaxResults $qboMaxLimit ");
 
-				if($taxcodes && !empty($taxcodes)){
+
+				// false is a failed request; an empty array is a page that genuinely holds nothing.
+				// Dropping what was read so far stops a short list being stored over the good one,
+				// because the step that stores it is guarded on this being non-empty. Refs #466
+				if($taxcodes === false){
+					$this->last_list_read_failed = true;
+					$allTaxCodes = array();
+					break;
+				}
+
+				if(!empty($taxcodes)){
 					foreach($taxcodes as $TaxCode){
 						$allTaxCodes[] = [
 							'id' => $this->qbo_clear_braces($TaxCode->getId()),
@@ -1459,6 +1784,11 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$saveData = serialize($allTaxCodes);
 				update_option('mw_wc_qbo_sync_app_data_new_qbo_taxcodes',$saveData,false);
 				return true;
+			}elseif(!$this->last_list_read_failed){
+				// Read in full and genuinely empty. The Rescan and Refresh handlers no longer clear the
+				// list before reading it, so without this, entries deleted or made inactive in
+				// QuickBooks would stay in the dropdowns. Refs #466
+				update_option('mw_wc_qbo_sync_app_data_new_qbo_taxcodes','',false);
 			}
 		}
 
@@ -1516,6 +1846,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 
 	public function save_all_departments(){        
 		if($this->is_connected()){
+			$this->last_list_read_failed = false;
 			$Context = $this->Context;
 			$realm = $this->realm;
 
@@ -1523,7 +1854,16 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			$qboMaxLimit = $this->qbo_query_limit;
 
 			$totalCount = $DepartmentService->query($Context, $realm, "SELECT COUNT(*)  FROM Department WHERE Active = true ");
+
 			$batchCount =  ($qboMaxLimit >= $totalCount) ? 1 : ceil($totalCount / $qboMaxLimit);
+
+			// A failed query returns false, and (1000 >= false) is true, so a count lost to a
+			// timeout used to cap this read at a single page of 1000. Nothing is read at all
+			// instead, which leaves the stored list alone. Refs #466
+			if($totalCount === false){
+				$this->last_list_read_failed = true;
+				$batchCount = 0;
+			}
 
 			$allDepartments = [];
 
@@ -1531,7 +1871,17 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$startPos = $i*$qboMaxLimit;
 				$departments = $DepartmentService->query($Context, $realm, "SELECT Id, Name FROM Department WHERE Active = true ORDER BY Name ASC STARTPOSITION $startPos MaxResults $qboMaxLimit ");
 
-				if($departments && !empty($departments)){
+
+				// false is a failed request; an empty array is a page that genuinely holds nothing.
+				// Dropping what was read so far stops a short list being stored over the good one,
+				// because the step that stores it is guarded on this being non-empty. Refs #466
+				if($departments === false){
+					$this->last_list_read_failed = true;
+					$allDepartments = array();
+					break;
+				}
+
+				if(!empty($departments)){
 					foreach($departments as $Department){
 						$allDepartments[] = [
 							'id' => $this->qbo_clear_braces($Department->getId()),
@@ -1545,6 +1895,11 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$saveData = serialize($allDepartments);
 				update_option('mw_wc_qbo_sync_app_data_new_qbo_departments',$saveData,false);
 				return true;
+			}elseif(!$this->last_list_read_failed){
+				// Read in full and genuinely empty. The Rescan and Refresh handlers no longer clear the
+				// list before reading it, so without this, entries deleted or made inactive in
+				// QuickBooks would stay in the dropdowns. Refs #466
+				update_option('mw_wc_qbo_sync_app_data_new_qbo_departments','',false);
 			}
 		}
 
@@ -1602,6 +1957,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 
 	public function save_all_classes(){        
         if($this->is_connected()){
+            $this->last_list_read_failed = false;
             $Context = $this->Context;
             $realm = $this->realm;
 
@@ -1609,7 +1965,16 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
             $qboMaxLimit = $this->qbo_query_limit;
 
             $totalCount = $ClassService->query($Context, $realm, "SELECT COUNT(*)  FROM Class WHERE Active = true ");
+
             $batchCount =  ($qboMaxLimit >= $totalCount) ? 1 : ceil($totalCount / $qboMaxLimit);
+
+            // A failed query returns false, and (1000 >= false) is true, so a count lost to a
+            // timeout used to cap this read at a single page of 1000. Nothing is read at all
+            // instead, which leaves the stored list alone. Refs #466
+            if($totalCount === false){
+                $this->last_list_read_failed = true;
+                $batchCount = 0;
+            }
 
             $allClasses = [];
 
@@ -1617,7 +1982,17 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
                 $startPos = $i*$qboMaxLimit;
                 $classes = $ClassService->query($Context, $realm, "SELECT Id, Name FROM Class WHERE Active = true ORDER BY Name ASC STARTPOSITION $startPos MaxResults $qboMaxLimit ");
 
-                if($classes && !empty($classes)){
+
+                // false is a failed request; an empty array is a page that genuinely holds nothing.
+                // Dropping what was read so far stops a short list being stored over the good one,
+                // because the step that stores it is guarded on this being non-empty. Refs #466
+                if($classes === false){
+                    $this->last_list_read_failed = true;
+                    $allClasses = array();
+                    break;
+                }
+
+                if(!empty($classes)){
                     foreach($classes as $Class){
                         $allClasses[] = [
                             'id' => $this->qbo_clear_braces($Class->getId()),
@@ -1631,6 +2006,11 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
                 $saveData = serialize($allClasses);
                 update_option('mw_wc_qbo_sync_app_data_new_qbo_classes',$saveData,false);
                 return true;
+            }elseif(!$this->last_list_read_failed){
+                // Read in full and genuinely empty. The Rescan and Refresh handlers no longer clear the
+                // list before reading it, so without this, entries deleted or made inactive in
+                // QuickBooks would stay in the dropdowns. Refs #466
+                update_option('mw_wc_qbo_sync_app_data_new_qbo_classes','',false);
             }
         }
 
@@ -1708,8 +2088,150 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		return $options;
 	}
 
+	public function save_all_dimensions(){
+		if($this->is_connected()){
+			$this->last_list_read_failed = false;
+			if($this->is_ies_company()){
+				return $this->save_all_ies_dimensions();
+			}
+
+			$Context = $this->Context;
+			$realm = $this->realm;
+
+			$DimensionService = new \QuickBooks_IPP_Service_Dimension();
+			$qboMaxLimit = $this->qbo_query_limit;
+
+			$totalCount = $DimensionService->query($Context, $realm, "SELECT COUNT(*) FROM Dimension WHERE Active = true ");
+
+			$batchCount =  ($qboMaxLimit >= $totalCount) ? 1 : ceil($totalCount / $qboMaxLimit);
+
+			// A failed query returns false, and (1000 >= false) is true, so a count lost to a
+			// timeout used to cap this read at a single page of 1000. Nothing is read at all
+			// instead, which leaves the stored list alone. Refs #466
+			if($totalCount === false){
+				$this->last_list_read_failed = true;
+				$batchCount = 0;
+			}
+
+			$allDimensions = [];
+
+			for ($i=0; $i<$batchCount; $i++) {
+				$startPos = $i*$qboMaxLimit;
+				$dimensions = $DimensionService->query($Context, $realm, "SELECT Id, Name FROM Dimension WHERE Active = true ORDER BY Name ASC STARTPOSITION $startPos MaxResults $qboMaxLimit ");
+
+
+				// false is a failed request; an empty array is a page that genuinely holds nothing.
+				// Dropping what was read so far stops a short list being stored over the good one,
+				// because the step that stores it is guarded on this being non-empty. Refs #466
+				if($dimensions === false){
+					$this->last_list_read_failed = true;
+					$allDimensions = array();
+					break;
+				}
+
+				if(!empty($dimensions)){
+					foreach($dimensions as $Dimension){
+						$allDimensions[] = [
+							'id' => $this->qbo_clear_braces($Dimension->getId()),
+							'name' => $Dimension->getName(),
+						];
+					}
+				}
+			}
+
+			if(!empty($allDimensions)){
+				$saveData = serialize($allDimensions);
+				update_option('mw_wc_qbo_sync_app_data_new_qbo_dimensions',$saveData,false);
+				return true;
+			}elseif(!$this->last_list_read_failed){
+				// Read in full and genuinely empty. The Rescan and Refresh handlers no longer clear the
+				// list before reading it, so without this, entries deleted or made inactive in
+				// QuickBooks would stay in the dropdowns. Refs #466
+				update_option('mw_wc_qbo_sync_app_data_new_qbo_dimensions','',false);
+			}
+		}
+
+		return false;
+	}
+
+	//Dimension Dropdown
+	public function get_dimension_dropdown_list($s_val='',$txl_lavel=false,$realtime=false){
+		$options = '';
+
+		if($this->is_plg_lc_p_l()){
+			return $options;
+		}
+
+		if(!$txl_lavel){
+			if(!$this->is_ies_company()){
+				return false;
+			}
+		}
+
+		//
+		if(!$this->is_ies_company()){
+			return $options;
+		}
+
+		if($this->is_connected()){
+			# New - QBO Local Data Support
+			if($this->use_new_qbo_local_data('dimension') && !$realtime){
+				// IES: use GraphQL-based dimension data stored in ies_dimensions option
+				$ies_options = $this->get_ies_dimension_dropdown_options($s_val);
+				if(!empty($ies_options)){
+					return $ies_options;
+				}
+
+				// Fallback: old flat dimension list (non-IES legacy path)
+				$dbData = get_option('mw_wc_qbo_sync_app_data_new_qbo_dimensions');
+				if(!empty($dbData)){
+					$dbData = is_string($dbData) ? unserialize($dbData) : $dbData;
+					if(is_array($dbData) && !empty($dbData)){
+						foreach($dbData as $dim){
+							$selected = '';
+							if($s_val == $dim['id']){
+								$selected = ' selected="selected" ';
+							}
+
+							$options.= '<option '.$selected.' value="'.esc_attr($dim['id']).'">'.$this->escape($dim['name']).'</option>';
+						}
+					}
+				}
+
+				return $options;
+			}
+
+			$Context = $this->Context;
+			$realm = $this->realm;
+
+			$DimensionService = new QuickBooks_IPP_Service_Dimension();
+			$qboMaxLimit = $this->qbo_query_limit;
+			$totalCount = $DimensionService->query($Context, $realm, "SELECT COUNT(*) FROM Dimension");
+			$batchCount =  ($qboMaxLimit >= $totalCount) ? 1 : ceil($totalCount / $qboMaxLimit);
+			for ($i=0; $i<$batchCount; $i++) {
+				$startPos = $i*$qboMaxLimit;
+				$dimensions = $DimensionService->query($Context, $realm, "SELECT Id , Name FROM Dimension STARTPOSITION $startPos MaxResults $qboMaxLimit ");
+				if($dimensions && !empty($dimensions)){
+					foreach($dimensions as $Dimension){
+						$Name = $Dimension->getName();
+						$Id = $this->qbo_clear_braces($Dimension->getId());
+
+						$selected = '';
+						if($s_val==$Id){
+							$selected = ' selected="selected" ';
+						}
+						$options.= '<option '.$selected.' value="'.esc_attr($Id).'">'.$this->escape($Name).'</option>';
+					}
+				}
+			}
+		}
+
+		return $options;
+	}
+
 	public function save_all_payment_methods(){        
 		if($this->is_connected()){
+			$this->last_list_read_failed = false;
 			$Context = $this->Context;
 			$realm = $this->realm;
 
@@ -1717,7 +2239,16 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			$qboMaxLimit = $this->qbo_query_limit;
 
 			$totalCount = $PaymentMethodService->query($Context, $realm, "SELECT COUNT(*)  FROM PaymentMethod");
+
 			$batchCount =  ($qboMaxLimit >= $totalCount) ? 1 : ceil($totalCount / $qboMaxLimit);
+
+			// A failed query returns false, and (1000 >= false) is true, so a count lost to a
+			// timeout used to cap this read at a single page of 1000. Nothing is read at all
+			// instead, which leaves the stored list alone. Refs #466
+			if($totalCount === false){
+				$this->last_list_read_failed = true;
+				$batchCount = 0;
+			}
 
 			$allPaymentMethods = [];
 
@@ -1725,7 +2256,17 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$startPos = $i*$qboMaxLimit;
 				$pmethods = $PaymentMethodService->query($Context, $realm, "SELECT Id, Name FROM PaymentMethod ORDER BY Name ASC STARTPOSITION $startPos MaxResults $qboMaxLimit ");
 
-				if($pmethods && !empty($pmethods)){
+
+				// false is a failed request; an empty array is a page that genuinely holds nothing.
+				// Dropping what was read so far stops a short list being stored over the good one,
+				// because the step that stores it is guarded on this being non-empty. Refs #466
+				if($pmethods === false){
+					$this->last_list_read_failed = true;
+					$allPaymentMethods = array();
+					break;
+				}
+
+				if(!empty($pmethods)){
 					foreach($pmethods as $PaymentMethod){
 						$allPaymentMethods[] = [
 							'id' => $this->qbo_clear_braces($PaymentMethod->getId()),
@@ -1739,6 +2280,11 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$saveData = serialize($allPaymentMethods);
 				update_option('mw_wc_qbo_sync_app_data_new_qbo_paymentmethods',$saveData,false);
 				return true;
+			}elseif(!$this->last_list_read_failed){
+				// Read in full and genuinely empty. The Rescan and Refresh handlers no longer clear the
+				// list before reading it, so without this, entries deleted or made inactive in
+				// QuickBooks would stay in the dropdowns. Refs #466
+				update_option('mw_wc_qbo_sync_app_data_new_qbo_paymentmethods','',false);
 			}
 		}
 
@@ -1829,6 +2375,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 
 	public function save_all_accounts(){        
 		if($this->is_connected()){
+			$this->last_list_read_failed = false;
 			$Context = $this->Context;
 			$realm = $this->realm;
 
@@ -1836,7 +2383,16 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			$qboMaxLimit = $this->qbo_query_limit;
 
 			$totalCount = $AccountService->query($Context, $realm, "SELECT COUNT(*)  FROM Account");
+
 			$batchCount =  ($qboMaxLimit >= $totalCount) ? 1 : ceil($totalCount / $qboMaxLimit);
+
+			// A failed query returns false, and (1000 >= false) is true, so a count lost to a
+			// timeout used to cap this read at a single page of 1000. Nothing is read at all
+			// instead, which leaves the stored list alone. Refs #466
+			if($totalCount === false){
+				$this->last_list_read_failed = true;
+				$batchCount = 0;
+			}
 
 			$allAccounts = [];
 
@@ -1844,7 +2400,17 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$startPos = $i*$qboMaxLimit;
 				$accounts = $AccountService->query($Context, $realm, "SELECT Id, FullyQualifiedName, AccountType FROM Account ORDER BY FullyQualifiedName ASC STARTPOSITION $startPos MaxResults $qboMaxLimit ");
 
-				if($accounts && !empty($accounts)){
+
+				// false is a failed request; an empty array is a page that genuinely holds nothing.
+				// Dropping what was read so far stops a short list being stored over the good one,
+				// because the step that stores it is guarded on this being non-empty. Refs #466
+				if($accounts === false){
+					$this->last_list_read_failed = true;
+					$allAccounts = array();
+					break;
+				}
+
+				if(!empty($accounts)){
 					foreach($accounts as $Account){
 						$allAccounts[] = [
 							'id' => $this->qbo_clear_braces($Account->getId()),
@@ -1859,6 +2425,11 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$saveData = serialize($allAccounts);
 				update_option('mw_wc_qbo_sync_app_data_new_qbo_accounts',$saveData,false);
 				return true;
+			}elseif(!$this->last_list_read_failed){
+				// Read in full and genuinely empty. The Rescan and Refresh handlers no longer clear the
+				// list before reading it, so without this, entries deleted or made inactive in
+				// QuickBooks would stay in the dropdowns. Refs #466
+				update_option('mw_wc_qbo_sync_app_data_new_qbo_accounts','',false);
 			}
 		}
 
@@ -1945,8 +2516,14 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				if($this->get_option('mw_wc_qbo_sync_app_setting_qbo_accounts_data_fetched') != 'true'){
 					# Fetch and save new QBO accounts into DB
 					$this->save_all_accounts();
-					update_option('mw_wc_qbo_sync_app_setting_qbo_accounts_data_fetched','true',false);
-					$this->mw_wc_qbo_sync_plugin_options['mw_wc_qbo_sync_app_setting_qbo_accounts_data_fetched'] = 'true';
+
+					// Stamped only when the list was actually read. It used to be stamped either way,
+					// so one failed read left this branch permanently skipped and the dropdown empty
+					// for good. An empty list from a successful read still counts. Refs #466
+					if(!$this->list_read_failed()){
+						update_option('mw_wc_qbo_sync_app_setting_qbo_accounts_data_fetched','true',false);
+						$this->mw_wc_qbo_sync_plugin_options['mw_wc_qbo_sync_app_setting_qbo_accounts_data_fetched'] = 'true';
+					}
 				}
 
 				# New - QBO Local Data Support
@@ -1999,6 +2576,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 
 	public function save_all_categories(){        
 		if($this->is_connected()){
+			$this->last_list_read_failed = false;
 			$Context = $this->Context;
 			$realm = $this->realm;
 
@@ -2006,7 +2584,16 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			$qboMaxLimit = $this->qbo_query_limit;
 
 			$totalCount = $ItemService->query($Context, $realm, "SELECT COUNT(*)  FROM Item WHERE Type = 'Category'");
+
 			$batchCount =  ($qboMaxLimit >= $totalCount) ? 1 : ceil($totalCount / $qboMaxLimit);
+
+			// A failed query returns false, and (1000 >= false) is true, so a count lost to a
+			// timeout used to cap this read at a single page of 1000. Nothing is read at all
+			// instead, which leaves the stored list alone. Refs #466
+			if($totalCount === false){
+				$this->last_list_read_failed = true;
+				$batchCount = 0;
+			}
 
 			$allCategories = [];
 
@@ -2014,7 +2601,17 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$startPos = $i*$qboMaxLimit;
 				$categories = $ItemService->query($Context, $realm, "SELECT Id, FullyQualifiedName FROM Item WHERE Type = 'Category' ORDER BY FullyQualifiedName ASC STARTPOSITION $startPos MaxResults $qboMaxLimit ");
 
-				if($categories && !empty($categories)){
+
+				// false is a failed request; an empty array is a page that genuinely holds nothing.
+				// Dropping what was read so far stops a short list being stored over the good one,
+				// because the step that stores it is guarded on this being non-empty. Refs #466
+				if($categories === false){
+					$this->last_list_read_failed = true;
+					$allCategories = array();
+					break;
+				}
+
+				if(!empty($categories)){
 					foreach($categories as $Category){
 						$allCategories[] = [
 							'id' => $this->qbo_clear_braces($Category->getId()),
@@ -2028,6 +2625,11 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$saveData = serialize($allCategories);
 				update_option('mw_wc_qbo_sync_app_data_new_qbo_categories',$saveData,false);
 				return true;
+			}elseif(!$this->last_list_read_failed){
+				// Read in full and genuinely empty. The Rescan and Refresh handlers no longer clear the
+				// list before reading it, so without this, entries deleted or made inactive in
+				// QuickBooks would stay in the dropdowns. Refs #466
+				update_option('mw_wc_qbo_sync_app_data_new_qbo_categories','',false);
 			}
 		}
 
@@ -2042,8 +2644,14 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				if($this->get_option('mw_wc_qbo_sync_app_setting_qbo_categories_data_fetched') != 'true'){
 					# Fetch and save new QBO categories into DB
 					$this->save_all_categories();
-					update_option('mw_wc_qbo_sync_app_setting_qbo_categories_data_fetched','true',false);
-					$this->mw_wc_qbo_sync_plugin_options['mw_wc_qbo_sync_app_setting_qbo_categories_data_fetched'] = 'true';
+
+					// Stamped only when the list was actually read. It used to be stamped either way,
+					// so one failed read left this branch permanently skipped and the dropdown empty
+					// for good. An empty list from a successful read still counts. Refs #466
+					if(!$this->list_read_failed()){
+						update_option('mw_wc_qbo_sync_app_setting_qbo_categories_data_fetched','true',false);
+						$this->mw_wc_qbo_sync_plugin_options['mw_wc_qbo_sync_app_setting_qbo_categories_data_fetched'] = 'true';
+					}
 				}
 
 				# New - QBO Local Data Support
@@ -2094,6 +2702,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 
 	public function save_all_customertypes(){        
 		if($this->is_connected()){
+			$this->last_list_read_failed = false;
 			$Context = $this->Context;
 			$realm = $this->realm;
 
@@ -2101,7 +2710,16 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			$qboMaxLimit = $this->qbo_query_limit;
 
 			$totalCount = $CustomerTypeService->query($Context, $realm, "SELECT COUNT(*)  FROM CustomerType");
+
 			$batchCount =  ($qboMaxLimit >= $totalCount) ? 1 : ceil($totalCount / $qboMaxLimit);
+
+			// A failed query returns false, and (1000 >= false) is true, so a count lost to a
+			// timeout used to cap this read at a single page of 1000. Nothing is read at all
+			// instead, which leaves the stored list alone. Refs #466
+			if($totalCount === false){
+				$this->last_list_read_failed = true;
+				$batchCount = 0;
+			}
 
 			$allCustomerTypes = [];
 
@@ -2109,7 +2727,17 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$startPos = $i*$qboMaxLimit;
 				$customer_types = $CustomerTypeService->query($Context, $realm, "SELECT Id, Name FROM CustomerType ORDER BY Name ASC STARTPOSITION $startPos MaxResults $qboMaxLimit ");
 
-				if($customer_types && !empty($customer_types)){
+
+				// false is a failed request; an empty array is a page that genuinely holds nothing.
+				// Dropping what was read so far stops a short list being stored over the good one,
+				// because the step that stores it is guarded on this being non-empty. Refs #466
+				if($customer_types === false){
+					$this->last_list_read_failed = true;
+					$allCustomerTypes = array();
+					break;
+				}
+
+				if(!empty($customer_types)){
 					foreach($customer_types as $CustomerType){
 						$allCustomerTypes[] = [
 							'id' => $this->qbo_clear_braces($CustomerType->getId()),
@@ -2123,6 +2751,11 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$saveData = serialize($allCustomerTypes);
 				update_option('mw_wc_qbo_sync_app_data_new_qbo_customertypes',$saveData,false);
 				return true;
+			}elseif(!$this->last_list_read_failed){
+				// Read in full and genuinely empty. The Rescan and Refresh handlers no longer clear the
+				// list before reading it, so without this, entries deleted or made inactive in
+				// QuickBooks would stay in the dropdowns. Refs #466
+				update_option('mw_wc_qbo_sync_app_data_new_qbo_customertypes','',false);
 			}
 		}
 
@@ -3602,14 +4235,32 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		}
 		
 		$wf_v = $this->get_array_isset($w_pro,$pam_wf,'',true);
+		// Only against the QuickBooks SKU, because that is the one field the push filled from
+		// the MPN and cut at 100 characters. Matching MPN against the item Name is older
+		// behaviour and is left exactly as it was - cutting the value there could bind an item
+		// whose name happens to equal the shortened MPN, which it never matched before.
+		//
+		// The cut is applied to the raw value and decoded afterwards, in that order, because
+		// get_array_isset() decodes entities first and that changes where 100 characters lands.
+		// QuickBooks holds decode(cut(raw)); comparing cut(decode(raw)) would differ. Refs #464
+		if($pam_wf=='mpn' && $pam_qf=='sku'){
+			$wf_raw = isset($w_pro[$pam_wf])?$w_pro[$pam_wf]:'';
+			$wf_v = $this->get_array_isset(array('v'=>$this->normalise_mpn_for_qbo($wf_raw)),'v','',true);
+		}
 		//$this->_p($wf_v);
-		
+
 		foreach($all_qbo_products as $q_pro){
 			$is_match_map_product = false;
 			if(isset($q_pro[$pam_qf])){
 				//$this->_p($wf_v);
-				$qf_v = $this->get_array_isset($q_pro,$pam_qf,'',true);				
-				if($wf_v!='' && strtoupper($wf_v) == strtoupper($qf_v)){
+				$qf_v = stripslashes($this->get_array_isset($q_pro,$pam_qf,'',true));
+				// MPN is compared strictly: loose == reads numeric strings as numbers, so MPN
+				// "001" would bind to an unrelated QuickBooks SKU "1". Refs #464
+				if($pam_wf=='mpn'){
+					if((string) $wf_v!=='' && strtoupper((string) $wf_v) === strtoupper((string) $qf_v)){
+						$is_match_map_product = true;
+					}
+				}elseif($wf_v!='' && strtoupper($wf_v) == strtoupper($qf_v)){
 					$is_match_map_product = true;
 				}
 			}
@@ -3634,18 +4285,20 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		foreach($all_qbo_products as $q_pro){
 			//15-03-2017
 			$is_match_map_product = false;
+			$q_sku = stripslashes($q_pro['sku']);
+			$q_name = stripslashes($q_pro['name']);
 
 			if($map_by=='sku' && $sku!=''){
-				if($sku==$q_pro['sku']){
+				if($sku==$q_sku){
 					$is_match_map_product = true;
 				}
-				if($q_pro['sku']=='' && $sku==$q_pro['name']){
+				if($q_sku=='' && $sku==$q_name){
 					$is_match_map_product = true;
 				}
 			}
-			
+
 			if($map_by=='name' && $name!=''){
-				if($name==$q_pro['name']){
+				if($name==$q_name){
 					$is_match_map_product = true;
 				}
 			}
@@ -3680,15 +4333,28 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		}
 		
 		$m_whr = '';
+		$m_join = '';
+		$m_slt = '';
 		if($pam_wf=='sku'){
 			$m_whr.=" AND pm1.meta_value!=''";
 		}
 		
+		// MPN is a second postmeta column alongside SKU. The join is added only when MPN
+		// is the chosen field, so every other automap runs the exact query it ran before.
+		// WooCommerce 11.4 stores it under _mpn; earlier versions simply match nothing.
+		// Refs #464
+		if($pam_wf=='mpn'){
+			$m_whr.=" AND pm2.meta_value!=''";
+			$m_join.=" LEFT JOIN ".$wpdb->postmeta." pm2 ON ( pm2.post_id = p.ID AND pm2.meta_key = '_mpn' )";
+			$m_slt.=" , pm2.meta_value AS mpn";
+		}
+		
 		$sql = "
-			SELECT DISTINCT(p.ID), p.post_title AS name, pm1.meta_value AS sku
+			SELECT DISTINCT(p.ID), p.post_title AS name, pm1.meta_value AS sku{$m_slt}
 			FROM ".$wpdb->posts." p
 			LEFT JOIN ".$wpdb->postmeta." pm1 ON ( pm1.post_id = p.ID
 			AND pm1.meta_key =  '_sku' )
+			{$m_join}
 			WHERE p.post_type =  'product'
 			AND p.post_status NOT IN('trash','auto-draft','inherit')
 			{$m_whr}
@@ -3696,7 +4362,12 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		
 		$all_wc_products = $this->get_data($sql);
 		$table_qbo_items = $wpdb->prefix."mw_wc_qbo_sync_qbo_items";
-		$all_qbo_products = $this->get_data("SELECT `itemid`, `sku` , `name` FROM `{$table_qbo_items}`");
+		
+		// Nothing beyond name and sku is read now that MPN is not a QuickBooks field. A store
+		// that saved MPN before never reaches here - the list check above returns first, so the
+		// run stops instead of matching on an empty column. Refs #464
+		$q_slt = '';
+		$all_qbo_products = $this->get_data("SELECT `itemid`, `sku` , `name`{$q_slt} FROM `{$table_qbo_items}`");
 		
 		if(!$mo_um){
 			$table = $wpdb->prefix . 'mw_wc_qbo_sync_product_pairs';
@@ -3794,20 +4465,30 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		$m_join = '';
 		$m_slt = '';
 		
+		// SKU and MPN are both postmeta-backed, so they join the same way and only the
+		// meta key differs. WooCommerce 11.4 stores the MPN under _mpn; on earlier
+		// versions the join simply matches nothing. Refs #464
+		$m_meta_key = '';
 		if($vam_wf=='sku'){
+			$m_meta_key = '_sku';
+		}elseif($vam_wf=='mpn'){
+			$m_meta_key = '_mpn';
+		}
+		
+		if($m_meta_key!=''){
 			$m_whr.=" AND pm1.meta_value!=''";
 			$m_join.=" INNER JOIN ".$wpdb->postmeta." pm1 ON ( pm1.post_id = p.ID
-			AND pm1.meta_key =  '_sku' )";
+			AND pm1.meta_key =  '".esc_sql($m_meta_key)."' )";
 			
-			$m_slt.=" , pm1.meta_value AS sku";
+			$m_slt.=" , pm1.meta_value AS ".(($vam_wf=='mpn')?'mpn':'sku');
 		}
 		
 		// Safely construct the SQL query
 		$posts_table = esc_sql($wpdb->posts);
 		$postmeta_table = esc_sql($wpdb->postmeta);
 		
-		if($vam_wf=='sku'){
-			$sql_c = $wpdb->prepare("SELECT COUNT(*) FROM {$posts_table} p INNER JOIN {$postmeta_table} pm1 ON ( pm1.post_id = p.ID AND pm1.meta_key = %s ) WHERE p.post_type = %s AND p.post_status NOT IN('trash','auto-draft','inherit') AND pm1.meta_value != ''", '_sku', 'product_variation'); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table names safely escaped with esc_sql() above
+		if($m_meta_key!=''){
+			$sql_c = $wpdb->prepare("SELECT COUNT(*) FROM {$posts_table} p INNER JOIN {$postmeta_table} pm1 ON ( pm1.post_id = p.ID AND pm1.meta_key = %s ) WHERE p.post_type = %s AND p.post_status NOT IN('trash','auto-draft','inherit') AND pm1.meta_value != ''", $m_meta_key, 'product_variation'); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table names safely escaped with esc_sql() above
 		} else {
 			$sql_c = $wpdb->prepare("SELECT COUNT(*) FROM {$posts_table} p WHERE p.post_type = %s AND p.post_status NOT IN('trash','auto-draft','inherit')", 'product_variation'); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name safely escaped with esc_sql() above
 		}
@@ -3847,7 +4528,10 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		}
 		
 		$table_qbo_items = $wpdb->prefix."mw_wc_qbo_sync_qbo_items";
-		$all_qbo_products = $this->get_data("SELECT `itemid`, `sku` , `name` FROM `{$table_qbo_items}`");
+		
+		// See AutoMapProductWfQf(). Refs #464
+		$q_slt = '';
+		$all_qbo_products = $this->get_data("SELECT `itemid`, `sku` , `name`{$q_slt} FROM `{$table_qbo_items}`");
 		
 		for ($i=$li; $i<$mbc; $i++) {
 			$mlo = $i*$mml;
@@ -4029,13 +4713,23 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		}
 		
 		$wf_v = $this->get_array_isset($w_pro,$vam_wf,'',true);
-		
+		// See check_save_automap_product_data_wf_qf(). Refs #464
+		if($vam_wf=='mpn' && $vam_qf=='sku'){
+			$wf_raw = isset($w_pro[$vam_wf])?$w_pro[$vam_wf]:'';
+			$wf_v = $this->get_array_isset(array('v'=>$this->normalise_mpn_for_qbo($wf_raw)),'v','',true);
+		}
+
 		foreach($all_qbo_products as $q_pro){
 			$is_match_map_variation = false;
 			if(isset($q_pro[$vam_qf])){
 				//$this->_p($wf_v);
-				$qf_v = $this->get_array_isset($q_pro,$vam_qf,'',true);				
-				if($wf_v!='' && strtoupper($wf_v) == strtoupper($qf_v)){
+				$qf_v = stripslashes($this->get_array_isset($q_pro,$vam_qf,'',true));
+				// See check_save_automap_product_data_wf_qf(). Refs #464
+				if($vam_wf=='mpn'){
+					if((string) $wf_v!=='' && strtoupper((string) $wf_v) === strtoupper((string) $qf_v)){
+						$is_match_map_variation = true;
+					}
+				}elseif($wf_v!='' && strtoupper($wf_v) == strtoupper($qf_v)){
 					$is_match_map_variation = true;
 				}
 			}
@@ -4731,8 +5425,16 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		}
 	}
 
-	//
-	public function save_qbo_item_local($itemid,$name,$sku,$product_type){
+	/**
+	 * Insert or update one item in the local QuickBooks item cache.
+	 *
+	 * @param int         $itemid       QuickBooks item ID.
+	 * @param string      $name         Item name.
+	 * @param string      $sku          Item SKU.
+	 * @param string      $product_type Item type.
+	 * @return int|void The item ID or new row ID; nothing when $itemid is empty.
+	 */
+	public function save_qbo_item_local( $itemid, $name, $sku, $product_type ) {
 		$itemid = intval($itemid);
 		if($itemid){
 			global $wpdb;
@@ -4942,13 +5644,28 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			# Clear Local Data
 			update_option('mw_wc_qbo_sync_app_data_new_qbo_preferences_object','',false);
 			update_option('mw_wc_qbo_sync_app_data_new_qbo_companyinfo_object','',false);
+			delete_transient('mw_wc_qbo_cf_rest_v2_'  . substr(md5($this->realm), 0, 16));
+			delete_transient('mw_wc_qbo_cf_graphql_'  . substr(md5($this->realm), 0, 16));
+			delete_transient('mw_wc_qbo_ies_def_'     . substr(md5($this->realm), 0, 16));
+			delete_transient('mw_wc_qbo_ies_probe_'   . substr(md5($this->realm), 0, 16));
+			delete_transient('mw_wc_qbo_cf_rest_map_' . substr(md5($this->realm), 0, 16));
+			update_option('mw_wc_qbo_sync_app_data_ies_dimensions', '', false);
+			update_option('mw_wc_qbo_sync_app_setting_qbo_dimensions_data_fetched', '', false);
 
 			$this->qbo_company_preferences = false;
 			$this->qbo_company_info = false;
 
 			$this->set_qbo_company_info(true);
 			$this->get_qbo_company_preferences(true);
-		}		
+		}
+	}
+
+	public function clear_ies_transients(){
+		if(!empty($this->realm)){
+			$rk = substr(md5($this->realm), 0, 16);
+			delete_transient('mw_wc_qbo_ies_probe_' . $rk);
+			delete_transient('mw_wc_qbo_cf_rest_v2_'. $rk);
+		}
 	}
 
 	public function get_qbo_company_preferences($realtime=false){
@@ -4961,7 +5678,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 					if(is_object($dbObj) && $dbObj instanceof \QuickBooks_IPP_Object_Preferences){
 						#$this->_p($dbObj);
 						$this->qbo_company_preferences = $dbObj;
-						return;
+					return;
 					}
 				}				
 			}
@@ -5029,7 +5746,428 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		}
 		return $qbo_avl_cf_list;
 	}
-	
+
+	public function get_qbo_custom_fields_rest(){
+		if(empty($this->realm) || empty($this->creds['oauth_access_token'])){
+			return array();
+		}
+
+		$transient_key = 'mw_wc_qbo_cf_rest_v2_' . substr(md5($this->realm), 0, 16);
+		$cached = get_transient($transient_key);
+		if($cached !== false){
+			return is_array($cached) ? $cached : array();
+		}
+
+		$is_sandbox = isset($this->creds['sandbox']) ? (bool) $this->creds['sandbox'] : ($this->get_option('mw_wc_qbo_sync_sandbox_mode','') === 'yes');
+		$base       = $is_sandbox
+			? 'https://sandbox-quickbooks.api.intuit.com/v3/company/'
+			: 'https://quickbooks.api.intuit.com/v3/company/';
+		$url = $base . $this->realm . '/preferences?include=enhancedAllCustomFields&minorversion=70';
+
+		$response = wp_remote_get($url, array(
+			'headers' => array(
+				'Authorization' => 'Bearer ' . $this->creds['oauth_access_token'],
+				'Accept'        => 'application/json',
+			),
+			'timeout' => 30,
+		));
+
+		$response_code = wp_remote_retrieve_response_code($response);
+		$response_body = wp_remote_retrieve_body($response);
+
+		if(is_wp_error($response) || $response_code !== 200){
+			set_transient($transient_key, 'error', 5 * MINUTE_IN_SECONDS);
+			return array();
+		}
+
+		$body        = json_decode($response_body, true);
+		$cf_sections = isset($body['Preferences']['SalesFormsPrefs']['CustomField'])
+			? $body['Preferences']['SalesFormsPrefs']['CustomField']
+			: array();
+
+		if(empty($cf_sections)){
+			return array();
+		}
+
+		$result = array();
+		foreach($cf_sections as $section){
+			$items = isset($section['CustomField']) ? $section['CustomField'] : array();
+			foreach($items as $item){
+				if(!isset($item['Type']) || $item['Type'] !== 'StringType'){
+					continue;
+				}
+				if(empty($item['StringValue'])){
+					continue;
+				}
+				$cf_name  = isset($item['Name']) ? $item['Name'] : '';
+				$cf_id    = preg_replace('/\D/', '', $cf_name);
+				if(empty($cf_id)){
+					continue;
+				}
+				$cf_key          = $cf_id . ',' . $item['StringValue'];
+				$result[$cf_key] = $item['StringValue'];
+			}
+		}
+
+		if(!empty($result)){
+			set_transient($transient_key, $result, HOUR_IN_SECONDS);
+		}
+
+		return $result;
+	}
+
+	/**
+	 * Detects whether the connected company is IES (Intuit Enterprise Suite).
+	 * Primary: TrackDimensions in Preferences (requires app-foundations.custom-dimensions.read scope).
+	 * Fallback: probe the GraphQL dimensions endpoint — IES returns 200, standard QBO returns 403.
+	 * Result is cached for 1 hour.
+	 */
+	public function is_ies_company(){
+		if(empty($this->realm)){
+			return false;
+		}
+		// Sticky once confirmed — avoid re-probing.
+		if(get_option('mw_wc_qbo_sync_is_ies_company')){
+			return true;
+		}
+		$transient_key = 'mw_wc_qbo_ies_probe_' . substr(md5($this->realm), 0, 16);
+		$cached = get_transient($transient_key);
+		if($cached === 'yes'){
+			return true;
+		}
+		if($cached === 'no'){
+			return false;
+		}
+
+		// Canonical signal: the AppFoundations custom-dimensions endpoint only resolves on IES.
+		list($code, $raw) = $this->_graphql_request('query { appFoundationsActiveCustomDimensionDefinitions { edges { node { id } } } }');
+		$body = json_decode($raw, true);
+		$has_errors = !empty($body['errors']) && is_array($body['errors']);
+		$is_ies = ($code === 200 && !$has_errors && isset($body['data']['appFoundationsActiveCustomDimensionDefinitions']['edges']));
+
+		set_transient($transient_key, $is_ies ? 'yes' : 'no', HOUR_IN_SECONDS);
+		if($is_ies){
+			update_option('mw_wc_qbo_sync_is_ies_company', '1', false);
+		}
+		return $is_ies;
+	}
+
+	/**
+	 * Sends a GraphQL query to Intuit's AppFoundations endpoint.
+	 * Production: https://qb.api.intuit.com/graphql
+	 * Sandbox:    https://qb-sandbox.api.intuit.com/graphql
+	 * Endpoint is chosen from $this->creds['sandbox'] (set by the OAuth credentials
+	 * decoder), falling back to the mw_wc_qbo_sync_sandbox_mode admin option.
+	 * Returns [response_code, response_body].
+	 */
+	private function _graphql_request($query_string){
+		$is_sandbox = isset($this->creds['sandbox']) ? (bool) $this->creds['sandbox'] : ($this->get_option('mw_wc_qbo_sync_sandbox_mode','') === 'yes');
+		$endpoint   = $is_sandbox
+			? 'https://qb-sandbox.api.intuit.com/graphql'
+			: 'https://qb.api.intuit.com/graphql';
+
+		$headers = array(
+			'Authorization' => 'Bearer ' . $this->creds['oauth_access_token'],
+			'Content-Type'  => 'application/json',
+			'Accept'        => 'application/json',
+		);
+		$body = wp_json_encode(array('query' => $query_string));
+
+		$response = wp_remote_post($endpoint, array('headers' => $headers, 'body' => $body, 'timeout' => 30));
+		if(is_wp_error($response)){
+			return array(0, '');
+		}
+		$response_code = wp_remote_retrieve_response_code($response);
+		$response_body = wp_remote_retrieve_body($response);
+		return array((int) $response_code, (string) $response_body);
+	}
+
+	public function get_qbo_custom_fields_graphql(){
+		if(empty($this->realm) || empty($this->creds['oauth_access_token'])){
+			return array();
+		}
+
+		$transient_key = 'mw_wc_qbo_cf_graphql_v2_' . substr(md5($this->realm), 0, 16);
+		$cached = get_transient($transient_key);
+		if($cached !== false){
+			return is_array($cached) ? $cached : array();
+		}
+
+		// Matches QBO_SANDBOX_GRAPHQL.postman_collection.json "Read Custom Fields"
+		$graphql_query = 'query GetAllCustomFieldDefinitions { appFoundationsCustomFieldDefinitions { edges { node { id legacyIDV2 label dataType active colorCode entityVersion associations { associatedEntity active associationCondition allowedOperations validationOptions { __typename } } dropDownOptions { id value active order } } } } }';
+
+		list($response_code, $response_body) = $this->_graphql_request($graphql_query);
+
+		if($response_code !== 200){
+			set_transient($transient_key, 'error', 5 * MINUTE_IN_SECONDS);
+			return array();
+		}
+
+		$body = json_decode($response_body, true);
+
+		// Intuit returns HTTP 200 with errors[] on scope/auth failures (e.g. AUTHORIZATION_DENIED
+		// from custom-extensions-service when the app-foundations.custom-field-definitions.read
+		// scope isn't on the OAuth grant). Treat as failure so callers fall back to REST/Preferences.
+		if(!empty($body['errors']) && is_array($body['errors'])){
+			$first_error = $body['errors'][0];
+			$err_code    = isset($first_error['extensions']['errorCode']['errorCode']) ? $first_error['extensions']['errorCode']['errorCode'] : '';
+			$err_msg     = isset($first_error['message']) ? $first_error['message'] : '';
+			// error_log('[MW QBO Sync] appFoundationsCustomFieldDefinitions GraphQL error code=' . $err_code . ' message=' . $err_msg);
+			set_transient($transient_key, 'error', 5 * MINUTE_IN_SECONDS);
+			return array();
+		}
+
+		$edges = isset($body['data']['appFoundationsCustomFieldDefinitions']['edges'])
+			? $body['data']['appFoundationsCustomFieldDefinitions']['edges']
+			: array();
+
+		if(empty($edges)){
+			return array();
+		}
+
+		$result = array();
+		foreach($edges as $edge){
+			$field = isset($edge['node']) ? $edge['node'] : array();
+			if(empty($field) || empty($field['label'])){
+				continue;
+			}
+			if(isset($field['active']) && $field['active'] === false){
+				continue;
+			}
+			// Only include fields with an active Transaction association — Contact-only fields
+			// don't apply to invoice/sales receipt sync and would be no-ops if mapped here.
+			$has_txn_assoc = false;
+			if(!empty($field['associations']) && is_array($field['associations'])){
+				foreach($field['associations'] as $assoc){
+					if(isset($assoc['associatedEntity']) && $assoc['associatedEntity'] === '/transactions/Transaction'){
+						if(!isset($assoc['active']) || $assoc['active'] !== false){
+							$has_txn_assoc = true;
+							break;
+						}
+					}
+				}
+			}
+			if(!$has_txn_assoc){
+				continue;
+			}
+			// legacyIDV2 is the integer DefinitionId used by the REST API — use it when present
+			// so existing invoice/sales receipt sync continues to work unchanged.
+			$cf_id           = !empty($field['legacyIDV2']) ? $field['legacyIDV2'] : $field['id'];
+			$cf_key          = $cf_id . ',' . $field['label'];
+			$result[$cf_key] = $field['label'];
+		}
+
+		if(!empty($result)){
+			set_transient($transient_key, $result, HOUR_IN_SECONDS);
+		}
+
+		return $result;
+	}
+
+	public function get_ies_dimension_definitions_graphql(){
+		if(empty($this->realm) || empty($this->creds['oauth_access_token'])){
+			return array();
+		}
+
+		$transient_key = 'mw_wc_qbo_ies_def_' . substr(md5($this->realm), 0, 16);
+		$cached = get_transient($transient_key);
+		if($cached !== false){
+			return is_array($cached) ? $cached : array();
+		}
+
+		$query = 'query { appFoundationsActiveCustomDimensionDefinitions { edges { node { id label active } } } }';
+
+		list($response_code, $response_body) = $this->_graphql_request($query);
+
+		if($response_code !== 200){
+			set_transient($transient_key, 'error', 5 * MINUTE_IN_SECONDS);
+			return array();
+		}
+
+		$body = json_decode($response_body, true);
+
+		if(!empty($body['errors']) && is_array($body['errors'])){
+			set_transient($transient_key, 'error', 5 * MINUTE_IN_SECONDS);
+			return array();
+		}
+
+		$edges = isset($body['data']['appFoundationsActiveCustomDimensionDefinitions']['edges'])
+			? $body['data']['appFoundationsActiveCustomDimensionDefinitions']['edges']
+			: array();
+
+		$result = array();
+		foreach($edges as $edge){
+			$def = isset($edge['node']) ? $edge['node'] : array();
+			if(empty($def['id']) || empty($def['label'])) continue;
+			if(isset($def['active']) && $def['active'] === false) continue;
+			$result[] = array('id' => $def['id'], 'label' => $def['label']);
+		}
+
+		if(!empty($result)){
+			set_transient($transient_key, $result, HOUR_IN_SECONDS);
+		}
+
+		return $result;
+	}
+
+	/**
+	 * Fetches values for every dimension definition in a single GraphQL request
+	 * using aliased subqueries (e.g. v0: …, v1: …). Returns [def_id => values[]].
+	 */
+	private function fetch_ies_dimension_values_batch(array $def_ids){
+		if(empty($def_ids) || empty($this->realm) || empty($this->creds['oauth_access_token'])){
+			return array();
+		}
+
+		$alias_to_def  = array();
+		$value_queries = array();
+		foreach(array_values($def_ids) as $idx => $def_id){
+			if(empty($def_id)) continue;
+			$alias = 'v' . $idx;
+			$alias_to_def[$alias] = $def_id;
+			$value_queries[] = $alias . ': appFoundationsActiveCustomDimensionValues(filters: { definitionId: "' . esc_js($def_id) . '" }, first: 100) { edges { node { id label active } } }';
+		}
+
+		if(empty($value_queries)){
+			return array();
+		}
+
+		$query = 'query { ' . implode(' ', $value_queries) . ' }';
+		list($response_code, $response_body) = $this->_graphql_request($query);
+
+		if($response_code !== 200){
+			return array();
+		}
+
+		$body = json_decode($response_body, true);
+		if(!empty($body['errors']) && is_array($body['errors'])){
+			return array();
+		}
+
+		$result = array();
+		foreach($alias_to_def as $alias => $def_id){
+			$edges  = isset($body['data'][$alias]['edges']) ? $body['data'][$alias]['edges'] : array();
+			$values = array();
+			foreach($edges as $edge){
+				$val = isset($edge['node']) ? $edge['node'] : array();
+				if(empty($val['id']) || empty($val['label'])) continue;
+				if(isset($val['active']) && $val['active'] === false) continue;
+				$values[] = array('id' => $val['id'], 'label' => $val['label']);
+			}
+			$result[$def_id] = $values;
+		}
+
+		return $result;
+	}
+
+	public function save_all_ies_dimensions(){
+		$definitions = $this->get_ies_dimension_definitions_graphql();
+		if(empty($definitions)){
+			return false;
+		}
+
+		$values_by_def = $this->fetch_ies_dimension_values_batch(array_column($definitions, 'id'));
+
+		$data = array();
+		foreach($definitions as $def){
+			$data[] = array(
+				'id'     => $def['id'],
+				'label'  => $def['label'],
+				'values' => isset($values_by_def[$def['id']]) ? $values_by_def[$def['id']] : array(),
+			);
+		}
+
+		if(!empty($data)){
+			update_option('mw_wc_qbo_sync_app_data_ies_dimensions', serialize($data), false);
+			return true;
+		}
+
+		return false;
+	}
+
+	public function get_ies_dimensions_data(){
+		$raw = get_option('mw_wc_qbo_sync_app_data_ies_dimensions');
+		if(empty($raw)){
+			return array();
+		}
+		$data = is_string($raw) ? unserialize($raw) : $raw;
+		return is_array($data) ? $data : array();
+	}
+
+	public function get_ies_dimension_dropdown_options($s_val = ''){
+		$dims = $this->get_ies_dimensions_data();
+		if(empty($dims)){
+			return '';
+		}
+		// $s_val can be a single combo, a comma-separated list of combos, or an array of combos.
+		// Multiple selections are supported when rendered inside a <select multiple>.
+		if (is_array($s_val)) {
+			$selected_set = array_filter(array_map('strval', $s_val));
+		} else {
+			$selected_set = array_filter(array_map('trim', explode(',', (string) $s_val)));
+		}
+		$selected_set = array_flip($selected_set);
+
+		$options = '';
+		foreach($dims as $def){
+			if(empty($def['id']) || empty($def['label']) || empty($def['values'])){
+				continue;
+			}
+			$options .= '<optgroup label="' . esc_attr($def['label']) . '">';
+			foreach($def['values'] as $val){
+				$combo    = $def['id'] . ':' . $val['id'];
+				$selected = isset($selected_set[$combo]) ? ' selected="selected"' : '';
+				$options .= '<option' . $selected . ' value="' . esc_attr($combo) . '">' . $this->escape($val['label']) . '</option>';
+			}
+			$options .= '</optgroup>';
+		}
+		return $options;
+	}
+
+	public function apply_ies_dimensions($line, $dim_value){
+		if(empty($dim_value) || !is_string($dim_value)){
+			return;
+		}
+		// Multi-dimension support: dim_value is one or more "def_id:val_id" combos comma-joined,
+		// e.g. "1000000001:1000000002,1000000005:1000000006". One Dimension definition contributes
+		// at most one value per line (QBO semantics).
+		$combos = array_filter(array_map('trim', explode(',', $dim_value)));
+		if(empty($combos)){
+			return;
+		}
+
+		// Per https://developer.intuit.com/app/developer/ies/docs/workflows/manage-dimensions/dimensions-use-cases
+		// the line carries a SINGLE <CustomExtensions> block. Multiple dimensions on the same line
+		// go in as multiple <AssociatedValues> entries inside that one block (NOT as repeated
+		// <CustomExtensions> blocks — QBO treats those as last-wins).
+		// CustomExtensions is a peer of SalesItemLineDetail under <Line>.
+		// AssociatedValues uses its own class so the IPP serializer renders <AssociatedValues>
+		// rather than the generic <Object> name from QuickBooks_IPP_Object::resource().
+		if (!class_exists('QuickBooks_IPP_Object_AssociatedValues')) {
+			QuickBooks_Loader::load('/QuickBooks/IPP/Object/AssociatedValues.php');
+		}
+
+		$associated_values = array();
+		foreach ($combos as $combo) {
+			$parts = explode(':', $combo, 2);
+			if (count($parts) !== 2 || empty($parts[0]) || empty($parts[1])) {
+				continue;
+			}
+			$associated_values[] = new QuickBooks_IPP_Object_AssociatedValues(array(
+				'Key'   => $parts[0],
+				'Value' => $parts[1],
+			));
+		}
+		if (empty($associated_values)) {
+			return;
+		}
+
+		$ce = new QuickBooks_IPP_Object_CustomExtensions();
+		$ce->set('AssociatedValues', $associated_values);
+		$ce->set('ExtensionType', 'DIMENSION');
+		$line->set('CustomExtensions', array($ce));
+	}
+
 	/*Avl WC CF Map Fields*/
 	public function get_wc_static_billing_order_fields(){
 		$wsbof = array();
@@ -5401,11 +6539,11 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		}
 		
 		#New
-		$tfa_fl['wc_inv_id'] = 'WooCommerce Order ID';
-		$tfa_fl['wc_inv_num'] = 'WooCommerce Order Number';
-		
+		$wc_avl_cf_list['wc_inv_id'] = 'WooCommerce Order ID';
+		$wc_avl_cf_list['wc_inv_num'] = 'WooCommerce Order Number';
+
 		$wc_avl_cf_list['wc_order_shipping_details'] = 'Order Shipping Address Details';
-		$wc_avl_cf_list['wc_order_shipping_method_name'] = 'Order Shipping Method Name';		
+		$wc_avl_cf_list['wc_order_shipping_method_name'] = 'Order Shipping Method Name';
 		$wc_avl_cf_list['wc_order_phone_number'] = 'Order Phone Number';
 		if(!$is_bdofa && !$is_bdofa_wcfe){
 			//$wc_avl_cf_list['_billing_phone'] = 'billing_phone';
@@ -5414,19 +6552,19 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				unset($wc_avl_cf_list['_billing_phone']);
 			}
 		}
-		
+
 		$wc_avl_cf_list['wopn_for_ba_sa'] = 'Billing Phone In BillAddr, ShipAddr';
 		if($this->is_only_plugin_active('order-delivery-date','order_delivery_date')){
 			$wc_avl_cf_list['ordd_as_li_sd'] = 'Order Due Date In Line Item Service Date';
 		}
-		
+
 		/**/
 		$wc_avl_cf_list['wc_customer_username_field_val'] = 'Customer Username Field Value';
 		//$wc_avl_cf_list['wc_order_line_item_meta_1st'] = 'Order Line Item Meta (1st Line)';
 		$wc_avl_cf_list['wc_order_b_f_l_name'] = 'Order First + Last Name';
-		
+
 		$wc_avl_cf_list['Order_Comments_Notes'] = 'Order Comments';
-		$tfa_fl['Order_All_Coupons'] = 'Order Coupons';
+		$wc_avl_cf_list['Order_All_Coupons'] = 'Order Coupons';
 		
 		return $wc_avl_cf_list;
 	}
@@ -5492,62 +6630,53 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				}
 				
 				# QuickBooks Non-taxable Rate
-				if(empty($this->get_option('mw_wc_qbo_sync_tax_rule')) && !$this->get_qbo_company_setting('is_automated_sales_tax')){
+				$dbNonTaxableCode = (int) $this->get_option('mw_wc_qbo_sync_tax_rule');
+				if($dbNonTaxableCode < 1 && !$this->get_qbo_company_setting('is_automated_sales_tax')){
 					$TaxCodeService = new QuickBooks_IPP_Service_TaxCode();
 					$taxcodes = $TaxCodeService->query($Context, $realm, "SELECT Id , Name FROM TaxCode");
 					if($taxcodes && !empty($taxcodes)){
 						$qbntc = 0;
+
+						# 1st Condition: OUT_OF_SCOPE or Out of Scope
 						foreach($taxcodes as $TaxCode){
 							$tcn = $TaxCode->getName();
-							$tc_id = $this->qbo_clear_braces($TaxCode->getId());
+							$tc_id = (int) $this->qbo_clear_braces($TaxCode->getId());
 
-							if(!$qbntc){
-								if(strtolower($tcn) == strtolower('Out of Scope')){
-									$qbntc = $tc_id;
-								}
-							}
-
-							if($qbntc){
+							if($tcn == 'OUT_OF_SCOPE' || $tcn == 'Out of Scope'){
+								$qbntc = $tc_id;
 								break;
 							}
 						}
-						
+
+						# 2nd Condition: Exempt
 						if(!$qbntc){
 							foreach($taxcodes as $TaxCode){
 								$tcn = $TaxCode->getName();
-								$tc_id = $this->qbo_clear_braces($TaxCode->getId());
+								$tc_id = (int) $this->qbo_clear_braces($TaxCode->getId());
 
-								if(!$qbntc){
-									if($tcn == 'Exempt'){
-										$qbntc = $tc_id;
-									}
-								}
-
-								if($qbntc){
+								if($tcn == 'Exempt'){
+									$qbntc = $tc_id;
 									break;
 								}
 							}
 						}
 
+						# 3rd Condition: Zero-rated or ZeroTax 0.00
 						if(!$qbntc){
 							foreach($taxcodes as $TaxCode){
 								$tcn = $TaxCode->getName();
-								$tc_id = $this->qbo_clear_braces($TaxCode->getId());
+								$tc_id = (int) $this->qbo_clear_braces($TaxCode->getId());
 
-								if(!$qbntc){
-									if($tcn == 'Zero-rated'){
-										$qbntc = $tc_id;
-									}
-								}
-
-								if($qbntc){
+								if($tcn == 'Zero-rated' || $tcn == 'ZeroTax 0.00'){
+									$qbntc = $tc_id;
 									break;
 								}
 							}
 						}
 
 						if($qbntc > 0){
-							update_option('mw_wc_qbo_sync_default_qbo_item',$qbntc);
+							update_option('mw_wc_qbo_sync_default_qbo_item', $qbntc);
+							update_option('mw_wc_qbo_sync_tax_rule', $qbntc);
 						}
 					}
 				}
@@ -5656,8 +6785,48 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 	
 	public function get_qbo_company_setting($setting=''){
 		$return = false;
-		
+
 		if($setting!='' && $this->is_connected()){
+
+			// sf_str_type_custom_field_list uses its own REST/GraphQL calls — must bypass $prf guard
+			if($setting === 'sf_str_type_custom_field_list'){
+				// GraphQL appFoundationsCustomFieldDefinitions exposes all custom field definitions;
+				// REST's enhancedAllCustomFields caps at the 3 legacy SalesForms StringType fields.
+				// Try GraphQL first for every company, fall back to REST, then SDK Preferences.
+				$graphql_fields = $this->get_qbo_custom_fields_graphql();
+				if(!empty($graphql_fields)){
+					return $graphql_fields;
+				}
+				$rest_fields = $this->get_qbo_custom_fields_rest();
+				if(!empty($rest_fields)){
+					return $rest_fields;
+				}
+				// Fallback to Preferences SDK (returns first 3 fields only)
+				$prf_fb = $this->qbo_company_preferences;
+				if($prf_fb && $prf_fb->countSalesFormsPrefs() && $prf_fb->getSalesFormsPrefs()->countCustomField()){
+					$sf_str_cf_count = $prf_fb->getSalesFormsPrefs()->countCustomField();
+					for($i=0;$i<$sf_str_cf_count;$i++){
+						$cf_obj = $prf_fb->getSalesFormsPrefs()->getCustomField($i);
+						if($cf_obj->countCustomField()){
+							$cf_obj_count = $cf_obj->countCustomField();
+							for($j=0;$j<$cf_obj_count;$j++){
+								$cf_obj_f = $cf_obj->getCustomField($j);
+								if($cf_obj_f->getType() == 'StringType'){
+									$cf_nf = $cf_obj_f->getName();
+									$cf_id = substr($cf_nf, -1);
+									$cf_id = (int) $cf_id;
+									if($cf_id>0 && $cf_obj_f->getStringValue()!=''){
+										$cf_key = $cf_id.','.$cf_obj_f->getStringValue();
+										$return[$cf_key] = $cf_obj_f->getStringValue();
+									}
+								}
+							}
+						}
+					}
+				}
+				return $return;
+			}
+
 			/*
 			$Context = $this->Context;
 			$realm = $this->realm;
@@ -5719,32 +6888,6 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 
 					break;
 				
-				case 'sf_str_type_custom_field_list':
-					$return = array();
-					if($prf->countSalesFormsPrefs() && $prf->getSalesFormsPrefs()->countCustomField()){						
-						$sf_str_cf_count = $prf->getSalesFormsPrefs()->countCustomField();
-						for($i=0;$i<$sf_str_cf_count;$i++){											
-							$cf_obj = $prf->getSalesFormsPrefs()->getCustomField($i);
-							if($cf_obj->countCustomField()){
-								$cf_obj_count = $cf_obj->countCustomField();
-								for($j=0;$j<$cf_obj_count;$j++){
-									$cf_obj_f = $cf_obj->getCustomField($j);														
-									if($cf_obj_f->getType() == 'StringType'){
-										$cf_nf = $cf_obj_f->getName();
-										$cf_id = substr($cf_nf, -1);
-										$cf_id = (int) $cf_id;
-										if($cf_id>0 && $cf_obj_f->getStringValue()!=''){
-											$cf_key = $cf_id.','.$cf_obj_f->getStringValue();
-											$return[$cf_key] = $cf_obj_f->getStringValue();
-										}
-									}									
-								}
-							}							
-						}
-					}
-					
-					break;
-
 				case 'is_estimate_allowed':
 					if($prf->countSalesFormsPrefs() && $prf->getSalesFormsPrefs()->countAllowEstimates()){
 						$return = $prf->getSalesFormsPrefs()->getAllowEstimates();
@@ -5832,7 +6975,13 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 						$return = $prf->getAccountingInfoPrefs()->getClassTrackingPerTxnLine();
 					}
 					break;
-				
+
+				case 'TrackDimensions':
+					if($prf->countAccountingInfoPrefs()){
+						$return = $prf->getAccountingInfoPrefs()->getTrackDimensions();
+					}
+					break;
+
 				case 'QuantityOnHand':
 					if($prf->countProductAndServicesPrefs()){
 						$return = $prf->getProductAndServicesPrefs()->getQuantityOnHand();
@@ -6019,7 +7168,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		}
 		
 		if($key == 'mw_wc_qbo_sync_compt_p_wconmkn'){
-			if(!$this->option_checked('mw_wc_qbo_sync_compt_p_wsnop')){
+			if(!$this->is_wc_custom_order_number_enabled()){
 				return '';
 			}
 			
@@ -6208,7 +7357,10 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			return true;
 		}
 		
-		/**/
+		# This is the only gate on the negative-line-item fee path. Add/Update
+		# Invoice|SalesReceipt|Estimate and AddRefund read this option alone - each has
+		# `//$enable_transaction &&` commented out above the if, deliberately - so the
+		# payment-method map flags never reach them. Refs #442
 		if($option=='mw_wc_qbo_sync_sync_txn_fee_as_ng_li'){
 			if($this->is_plg_lc_p_l()){
 				return false;
@@ -6259,13 +7411,6 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			}
 		}
 
-		//
-		if($option == 'mw_wc_qbo_sync_all_order_to_customer'){
-			if($this->is_plg_lc_p_l()){
-				return false;
-			}
-		}
-		
 		if($this->get_option($option)=='true'){
 			return true;
 		}
@@ -6482,7 +7627,8 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$output .= "Stack Trace:\n";
 				$output .= str_repeat( '-', 50 ) . "\n";
 
-				$trace = debug_backtrace( DEBUG_BACKTRACE_IGNORE_ARGS, 15 ); // limit depth
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.debug_backtrace_debug_backtrace, QITStandard.PHP.DebugCode.DebugFunctionFound -- Used only for WooCommerce log output, not browser output
+			$trace = debug_backtrace( DEBUG_BACKTRACE_IGNORE_ARGS, 15 ); // limit depth
 				foreach ( $trace as $i => $call ) {
 					$func = isset( $call['function'] ) ? $call['function'] : '';
 					$class = isset( $call['class'] ) ? $call['class'] . $call['type'] : '';
@@ -6584,7 +7730,12 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		$log->info($output, array('source' => 'Myworks-QB-Request-Logger'));
 	}
 
-	public function save_log($log_title='',$log_msg='',$type='',$success=0,$add_into_loggly=false,$l_av='Other'){
+	# $flag sits between $success and $l_av because 66 call sites pass six arguments:
+	# save_log($title,$msg,$type,$status,true|false,'Add'|'Update'|'Void'). Without it the
+	# action value bound to $l_av was the boolean and the sixth argument was discarded
+	# outright. Nothing reads $flag yet - it is declared so the action value lands in
+	# $l_av as the call sites intend. Refs #417
+	public function save_log($log_title='',$log_msg='',$type='',$success=0,$flag=true,$l_av='Other'){
 		if($log_title!=''){
 			global $wpdb;
 			$table = $wpdb->prefix.'mw_wc_qbo_sync_log';
@@ -6615,42 +7766,6 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 
 			$wpdb->insert($table, $log_data);
 			//$log_id = $wpdb->insert_id;
-			if($add_into_loggly){
-
-				$loggly_msg = array();
-
-				$s_type = (intval($success))?'success':'error';
-				$loggly_msg['type'] = $s_type;
-
-				$licensekey = $this->get_option('mw_wc_qbo_sync_license');
-				$loggly_msg['licensekey'] = $licensekey;
-
-				$loggly_msg['url'] = get_site_url();
-				$loggly_msg['title'] = $log_title;
-				$loggly_msg['message'] = $log_msg;
-				//
-				if($type == 'Invoice'){$type = 'Order';}
-				
-				$loggly_msg['log_type'] = $type;
-				//
-				$loggly_msg['log_activity'] = $l_av;
-
-				$loggly_msg['product'] = 'WOOQBO';
-
-				if($this->is_connected()){
-					$realm = $this->realm;
-					$loggly_msg['qbo_realm'] = $realm;
-				}
-
-				/*
-				$loggly_msg = '';
-				$loggly_msg.= "URL: ".get_site_url()."\n";
-				$loggly_msg.="Title: ".$log_title;
-				$loggly_msg.="Message: ".$log_msg;
-				*/
-
-				$this->loggly_api_add_log($loggly_msg);
-			}
 
 		}
 	}
@@ -6765,6 +7880,12 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		//$name = $this->get_array_isset($product_data,'name','',true);
 
 		$sku = $this->get_array_isset($product_data,'_sku','',true);
+		// The cached QuickBooks items hold whatever the push sends as the SKU, so a store that
+		// fills it from the MPN has to be looked up on the MPN too. Comparing the WooCommerce
+		// SKU instead would both suppress real exports, when some other item happens to carry
+		// that SKU, and miss the item it should have found. Every caller of this is a push.
+		// Refs #464
+		$sku = $this->get_wc_product_push_sku($wc_product_id,$sku);
 		//$type = $this->get_array_isset($product_data,'type','',true);
 
 		$is_variation = $this->get_array_isset($product_data,'is_variation',false,false);
@@ -6863,23 +7984,285 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		}
 	}
 	
+	/**
+	 * Get the QBO transaction Id stored on an order for the given sync type (issue #360).
+	 *
+	 * Prefers the dedicated '_mw_qbo_sync_qbo_inv_id' key (written immediately after a
+	 * successful invoice add, see #359), then falls back to the Id inside the serialized
+	 * '_mw_qbo_sync_ord_details' meta, pinned to the matching SyncAs so a numerically-equal
+	 * Id from another transaction type can't match.
+	 *
+	 * @param int    $order_id WooCommerce order ID.
+	 * @param string $sync_as  'Invoice', 'SalesReceipt' or 'Estimate'.
+	 * @return string QBO transaction Id, or '' if none stored.
+	 */
+	/**
+	 * Is $qbo_doc_id the QuickBooks document that was synced from $order_id?
+	 *
+	 * Used to bind a public PDF request to the order it claims to belong to, so that
+	 * holding one order's link does not grant access to every document in the company
+	 * file. Reads the locally stored sync metadata only - no QuickBooks API call.
+	 *
+	 * @param int    $order_id   WooCommerce order ID.
+	 * @param string $qbo_doc_id QuickBooks document Id being requested.
+	 * @param string $type       '', 'SalesReceipt' or 'CreditMemo'.
+	 * @return bool
+	 */
+	public function order_owns_qbo_document($order_id,$qbo_doc_id,$type=''){
+		$order_id   = (int) $order_id;
+		# Cast the result: preg_replace() returns null on a PCRE failure, and null reaching
+		# hash_equals() below is a TypeError - a 500 on a public endpoint where a 403 is meant.
+		# Refs #419
+		$qbo_doc_id = (string) preg_replace('/[^0-9]/','',(string) $qbo_doc_id);
+		if(!$order_id || $qbo_doc_id===''){
+			return false;
+		}
+
+		# Credit memos carry their own DocNumber, unrelated to the order number, and nothing
+		# records one against the order locally, so there is no binding to check. Rejecting
+		# is the fail-closed answer for this order-bound path and costs nothing in practice:
+		# no link the plugin builds sends order_id together with type=CreditMemo. The order
+		# screen's PDF button only ever emits SalesReceipt or no type, and the credit-memo
+		# shortcode omits order_id entirely, so it takes the customer-account branch below,
+		# which binds by CustomerRef instead. An earlier note here claimed callers fall back
+		# to a capability check for these - they do not, and did not. Refs #419
+		if($type === 'CreditMemo'){
+			return false;
+		}
+
+		# Check the id recorded for the one entity this request will actually be served from.
+		# get_customer_ref_from_invoice() and get_qb_customer_invoice_pdf() dispatch strictly on
+		# $type, with '' meaning Invoice, so validating against any other entity's id authorises
+		# a document the request never returns: an order synced as Invoice with QBO id 100 used
+		# to approve ?id=100&type=SalesReceipt, and the sales receipt carrying id 100 is an
+		# unrelated document raised for whoever it belongs to. The remote fallback below already
+		# dispatches this way - this makes the local branch agree with it. Estimate leaves the
+		# set for the same reason: the endpoint accepts no type=Estimate, so an Estimate id
+		# could only ever have authorised a lookup against a different entity. Refs #419
+		$sync_as   = ($type === 'SalesReceipt') ? 'SalesReceipt' : 'Invoice';
+		$candidate = (string) preg_replace('/[^0-9]/','',(string) $this->get_synced_qbo_txn_id_for_order($order_id,$sync_as));
+		if($candidate!=='' && hash_equals($candidate,$qbo_doc_id)){
+			return true;
+		}
+
+		# Only AddInvoice records an id locally, and _mw_qbo_sync_ord_details is written
+		# solely when "Use Next QuickBooks Order #" is on, so a Sales-Receipt order on a
+		# store without that setting has no local id at all and the checks above cannot
+		# match. Falling through to false there rejected the order screen's own PDF button
+		# with a 403. Resolve it the way the order screen itself does - by DocNumber against
+		# QuickBooks - so the binding holds for those orders too. Refs #419
+		return $this->order_owns_qbo_document_remote($order_id,$qbo_doc_id,$type);
+	}
+
+	/**
+	 * Make a value usable as a quoted QuickBooks query value, or reject it.
+	 *
+	 * Single quote and backslash are the two characters that would terminate or escape the
+	 * quoted value, and this refuses outright rather than removing them. Removing them looked
+	 * safer but silently changes what is searched for: a prefix of X\ on order 42 would have
+	 * been looked up as X42, which can miss the order's real document and, worse, can collide
+	 * with a different document that genuinely is numbered X42 - turning a rewrite into a false
+	 * match. The order screen interpolates these raw, so its own lookup is already unreliable
+	 * for such a prefix and there is no valid document here to reject. Everything else a
+	 * DocNumber can legitimately carry, including / and #, is left intact. Refs #419.
+	 *
+	 * @since 3.0.4
+	 * @param string $value Raw order number or configured prefix.
+	 * @return string Cleaned value, empty when unusable so the caller refuses.
+	 */
+	private function clean_qbo_doc_number($value){
+		$value = (string) $value;
+		if(strpos($value,"'")!==false || strpos($value,'\\')!==false){
+			return '';
+		}
+		$value = (string) preg_replace('/[[:cntrl:]]/','',$value);
+		return trim($value);
+	}
+
+	/**
+	 * Quoted DocNumber candidates this order's document could be filed under.
+	 *
+	 * Mirrors the lookup the order screen builds at class-myworks-wc-qbo-sync-admin.php (the
+	 * $lookup_ids block before its get_push_invoice_map_data() call), so both resolve an order
+	 * to the same document. These two constructions must be changed together: if they drift,
+	 * the order screen renders a PDF link that this check then refuses. Refs #419.
+	 *
+	 * @since 3.0.4
+	 * @param int $order_id WooCommerce order id.
+	 * @return array Quoted candidates, empty when the order number is unusable.
+	 */
+	private function get_order_qbo_doc_numbers($order_id){
+		$order_id = (int) $order_id;
+		if(!$order_id){
+			return array();
+		}
+
+		$doc_no = '';
+		$is_qb_next_ord_num = false;
+		if($this->option_checked('mw_wc_qbo_sync_use_qb_next_ord_num_iowon') && !$this->get_qbo_company_setting('is_custom_txn_num_allowed')){
+			$is_qb_next_ord_num = true;
+			$doc_no = trim((string) $this->get_order_meta_hpos($order_id,'_mw_qbo_sync_ord_doc_no',true));
+		}
+
+		if(!$is_qb_next_ord_num){
+			$wc_inv_no = $this->get_woo_ord_number_from_order($order_id);
+			$doc_no = (!empty($wc_inv_no)) ? trim((string) $wc_inv_no) : (string) $order_id;
+		}
+
+		# These are interpolated into a QuickBooks query string, so strip only what could break
+		# out of the surrounding single quotes. An earlier version whitelisted alphanumerics
+		# here, which also removed / and #, and real formatted order numbers carry them -
+		# Sequential Order Numbers Pro's _order_number_formatted produces values like
+		# INV/2026/0042. That mangled the lookup into a miss and 403'd the PDF, which is the
+		# very failure this fallback exists to prevent. The order screen passes these through
+		# raw, so anything that resolves there resolves here. Refs #419
+		$doc_no = $this->clean_qbo_doc_number($doc_no);
+		if($doc_no===''){
+			return array();
+		}
+
+		$lookup = array("'{$doc_no}'","'S-{$doc_no}'","'OS-{$doc_no}'");
+		if(!$is_qb_next_ord_num){
+			$order_prefix = $this->clean_qbo_doc_number((string) $this->get_option('mw_wc_qbo_sync_order_doc_num_prefix'));
+			if($order_prefix!==''){
+				$lookup[] = "'{$order_prefix}{$doc_no}'";
+				$lookup[] = "'{$order_prefix}S-{$doc_no}'";
+				$lookup[] = "'{$order_prefix}OS-{$doc_no}'";
+			}
+		}
+
+		return $lookup;
+	}
+
+	/**
+	 * Resolve ownership against QuickBooks when no local id was recorded for the order.
+	 *
+	 * @since 3.0.4
+	 * @param int    $order_id   WooCommerce order id.
+	 * @param string $qbo_doc_id Requested QuickBooks document id, digits only.
+	 * @param string $type       'SalesReceipt', 'CreditMemo', or '' for Invoice.
+	 * @return bool True when the document is the one this order synced to.
+	 */
+	private function order_owns_qbo_document_remote($order_id,$qbo_doc_id,$type=''){
+		if(!$this->is_connected()){
+			return false;
+		}
+
+		$lookup = $this->get_order_qbo_doc_numbers($order_id);
+		if(empty($lookup)){
+			return false;
+		}
+
+		# Query the same entity the PDF will actually be fetched from. This deliberately does
+		# not go through get_push_invoice_map_data(): that picks its entity from the
+		# store-wide "order as sales receipt"/"as estimate" options, whereas
+		# get_customer_ref_from_invoice() and get_qb_customer_invoice_pdf() dispatch strictly
+		# on the requested $type. On a store with the store-wide sales-receipt option on, an
+		# order that resolves to Invoice per gateway produces a link with no type - binding
+		# would then have validated a SalesReceipt while the PDF returned the Invoice holding
+		# the same numeric id, which is a different document. Refs #419
+		foreach($this->get_qbo_doc_ids_by_doc_numbers($lookup,$type) as $candidate){
+			$candidate = (string) preg_replace('/[^0-9]/','',(string) $candidate);
+			if($candidate!=='' && hash_equals($candidate,$qbo_doc_id)){
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	# Ids of the documents carrying any of these DocNumbers, for the one entity that $type
+	# names - mirroring the SalesReceipt / CreditMemo / else-Invoice dispatch the PDF helpers
+	# use, so authorisation and retrieval can never read different entities. Refs #419
+	/**
+	 * Ids of the documents carrying any of these DocNumbers, for the entity $type names.
+	 *
+	 * @since 3.0.4
+	 * @param array  $lookup Quoted DocNumber candidates.
+	 * @param string $type   'SalesReceipt', 'CreditMemo', or '' for Invoice.
+	 * @return array Document ids, empty when disconnected or nothing matched.
+	 */
+	private function get_qbo_doc_ids_by_doc_numbers($lookup,$type=''){
+		if(!$this->is_connected() || empty($lookup)){
+			return array();
+		}
+
+		$Context = $this->Context;
+		$realm   = $this->realm;
+		$in      = implode(',',$lookup);
+		$rows    = false;
+
+		if($type === 'SalesReceipt'){
+			$Service = new QuickBooks_IPP_Service_SalesReceipt();
+			$rows = $Service->query($Context,$realm,"SELECT Id,DocNumber FROM SalesReceipt WHERE DocNumber IN({$in}) ");
+		}elseif($type === 'CreditMemo'){
+			# Not reachable today - order_owns_qbo_document() refuses CreditMemo before this
+			# point - but kept aligned so the two dispatches cannot drift apart later.
+			$Service = new QuickBooks_IPP_Service_CreditMemo();
+			$rows = $Service->query($Context,$realm,"SELECT Id,DocNumber FROM CreditMemo WHERE DocNumber IN({$in}) ");
+		}else{
+			$Service = new QuickBooks_IPP_Service_Invoice();
+			$rows = $Service->query($Context,$realm,"SELECT Id,DocNumber FROM Invoice WHERE DocNumber IN({$in}) ");
+		}
+
+		$ids = array();
+		if($rows && is_array($rows)){
+			foreach($rows as $row){
+				$ids[] = $this->qbo_clear_braces($row->getId());
+			}
+		}
+
+		return $ids;
+	}
+
+	private function get_synced_qbo_txn_id_for_order($order_id,$sync_as='Invoice'){
+		if($sync_as=='Invoice'){
+			$qbo_txn_id = trim((string) $this->get_order_meta_hpos($order_id,'_mw_qbo_sync_qbo_inv_id',true));
+			if($qbo_txn_id!=='' && $qbo_txn_id!=='0'){
+				return $qbo_txn_id;
+			}
+		}
+		$ord_details = $this->get_order_meta_hpos($order_id,'_mw_qbo_sync_ord_details',true);
+		if(is_array($ord_details) && isset($ord_details['Id'],$ord_details['SyncAs']) && $ord_details['SyncAs']==$sync_as){
+			$qbo_txn_id = trim((string) $ord_details['Id']);
+			if($qbo_txn_id!=='' && $qbo_txn_id!=='0'){
+				return $qbo_txn_id;
+			}
+		}
+		return '';
+	}
+
 	public function check_quickbooks_invoice_get_obj($wc_inv_id,$wc_inv_num='',$get_only_id=false){
 		if($this->is_connected()){
 			$Context = $this->Context;
 			$realm = $this->realm;
 			$DocNumber = ($wc_inv_num!='')?$wc_inv_num:$wc_inv_id;
-			
+
 			/**/
+			$qbo_query = '';
+			$order_prefix = trim($this->get_option('mw_wc_qbo_sync_order_doc_num_prefix'));
 			if($this->option_checked('mw_wc_qbo_sync_use_qb_next_ord_num_iowon') && !$this->get_qbo_company_setting('is_custom_txn_num_allowed')){
 				$DocNumber = $this->get_order_meta_hpos($wc_inv_id,'_mw_qbo_sync_ord_doc_no',true);
 				$DocNumber = trim($DocNumber);
 				if(empty($DocNumber)){
-					return false;
+					// The DocNumber meta is only written once an export fully completes. If a previous
+					// attempt died mid-request the invoice may still exist in QBO, so fall back to the
+					// stored QBO Id before treating the order as never synced (issue #360).
+					$qbo_txn_id = preg_replace('/[^0-9]/','',$this->get_synced_qbo_txn_id_for_order($wc_inv_id,'Invoice'));
+					if($qbo_txn_id===''){
+						return false;
+					}
+					$qbo_query = "SELECT * FROM Invoice WHERE Id = '$qbo_txn_id'";
 				}
+			} elseif(!empty($order_prefix)){
+				$DocNumber = $order_prefix . $DocNumber;
 			}
-			
+
+			if(empty($qbo_query)){
+				$qbo_query = "SELECT * FROM Invoice WHERE DocNumber = '$DocNumber'";
+			}
 			$invoiceService = new QuickBooks_IPP_Service_Invoice();
-			$invoices_data = $invoiceService->query($Context, $realm, "SELECT * FROM Invoice WHERE DocNumber = '$DocNumber'");
+			$invoices_data = $invoiceService->query($Context, $realm, $qbo_query);
 			//$this->_p($invoices_data,true);
 			if($invoices_data && !empty($invoices_data)){
 				$invoices_data = $invoices_data[0];
@@ -6897,18 +8280,32 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			$Context = $this->Context;
 			$realm = $this->realm;
 			$DocNumber = ($wc_inv_num!='')?$wc_inv_num:$wc_inv_id;
-			
+
 			/**/
+			$qbo_query = '';
+			$order_prefix = trim($this->get_option('mw_wc_qbo_sync_order_doc_num_prefix'));
 			if($this->option_checked('mw_wc_qbo_sync_use_qb_next_ord_num_iowon') && !$this->get_qbo_company_setting('is_custom_txn_num_allowed')){
 				$DocNumber = $this->get_order_meta_hpos($wc_inv_id,'_mw_qbo_sync_ord_doc_no',true);
 				$DocNumber = trim($DocNumber);
 				if(empty($DocNumber)){
-					return false;
+					// The DocNumber meta is only written once an export fully completes. If a previous
+					// attempt died mid-request the sales receipt may still exist in QBO, so fall back to
+					// the stored QBO Id before treating the order as never synced (issue #360).
+					$qbo_txn_id = preg_replace('/[^0-9]/','',$this->get_synced_qbo_txn_id_for_order($wc_inv_id,'SalesReceipt'));
+					if($qbo_txn_id===''){
+						return false;
+					}
+					$qbo_query = "SELECT * FROM SalesReceipt WHERE Id = '$qbo_txn_id'";
 				}
+			} elseif(!empty($order_prefix)){
+				$DocNumber = $order_prefix . $DocNumber;
 			}
-			
+
+			if(empty($qbo_query)){
+				$qbo_query = "SELECT * FROM SalesReceipt WHERE DocNumber = '$DocNumber'";
+			}
 			$SalesReceiptService = new QuickBooks_IPP_Service_SalesReceipt();
-			$salesreceipt_data = $SalesReceiptService->query($Context, $realm, "SELECT * FROM SalesReceipt WHERE DocNumber = '$DocNumber'");
+			$salesreceipt_data = $SalesReceiptService->query($Context, $realm, $qbo_query);
 			//$this->_p($salesreceipt_data,true);
 			if($salesreceipt_data && !empty($salesreceipt_data)){
 				$salesreceipt_data = $salesreceipt_data[0];
@@ -6926,18 +8323,32 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			$Context = $this->Context;
 			$realm = $this->realm;
 			$DocNumber = ($wc_inv_num!='')?$wc_inv_num:$wc_inv_id;
-			
+
 			/**/
+			$qbo_query = '';
+			$order_prefix = trim($this->get_option('mw_wc_qbo_sync_order_doc_num_prefix'));
 			if($this->option_checked('mw_wc_qbo_sync_use_qb_next_ord_num_iowon') && !$this->get_qbo_company_setting('is_custom_txn_num_allowed')){
 				$DocNumber = $this->get_order_meta_hpos($wc_inv_id,'_mw_qbo_sync_ord_doc_no',true);
 				$DocNumber = trim($DocNumber);
 				if(empty($DocNumber)){
-					return false;
+					// The DocNumber meta is only written once an export fully completes. If a previous
+					// attempt died mid-request the estimate may still exist in QBO, so fall back to the
+					// stored QBO Id before treating the order as never synced (issue #360).
+					$qbo_txn_id = preg_replace('/[^0-9]/','',$this->get_synced_qbo_txn_id_for_order($wc_inv_id,'Estimate'));
+					if($qbo_txn_id===''){
+						return false;
+					}
+					$qbo_query = "SELECT * FROM Estimate WHERE Id = '$qbo_txn_id'";
 				}
+			} elseif(!empty($order_prefix)){
+				$DocNumber = $order_prefix . $DocNumber;
 			}
-			
+
+			if(empty($qbo_query)){
+				$qbo_query = "SELECT * FROM Estimate WHERE DocNumber = '$DocNumber'";
+			}
 			$EstimateService = new QuickBooks_IPP_Service_Estimate();
-			$estimate_data = $EstimateService->query($Context, $realm, "SELECT * FROM Estimate WHERE DocNumber = '$DocNumber'");
+			$estimate_data = $EstimateService->query($Context, $realm, $qbo_query);
 			//$this->_p($estimate_data,true);
 			if($estimate_data && !empty($estimate_data)){
 				$estimate_data = $estimate_data[0];
@@ -6998,8 +8409,312 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$wc_inv_id = $this->get_order_by_number_legacy($qbo_inv_sr_doc_no);
 			}
 		}
-		
+
 		return $wc_inv_id;
+	}
+
+	/**
+	 * Reverse lookup: find the WooCommerce order ID synced to a given QBO Invoice Id (issue #359).
+	 *
+	 * Matches on the QBO Invoice Id stored at sync time instead of the DocNumber, which can differ
+	 * from the WC order number when "Use Next QuickBooks Order #" or a DocNumber prefix is enabled.
+	 * Prefers the indexable '_mw_qbo_sync_qbo_inv_id' key, then falls back to the serialized
+	 * '_mw_qbo_sync_ord_details' meta for orders synced before that key existed.
+	 *
+	 * Only the HPOS data store honours a caller's 'meta_query'. WC_Data_Store_WP::get_wp_query_args()
+	 * drops that key for the legacy CPT store, so wc_get_orders() there ignored the filter entirely
+	 * and 'limit' => 1 returned the newest order on the site for every invoice - a payment then landed
+	 * on an unrelated order, or (since #373) was rejected with the real order never looked at. The
+	 * legacy branch therefore queries postmeta directly. Refs #428.
+	 *
+	 * @param string|int $qbo_inv_id QuickBooks Invoice Id.
+	 * @return int WooCommerce order ID, or 0 if none found.
+	 */
+	public function get_wc_order_id_from_qbo_invoice_id($qbo_inv_id = 0) {
+		$qbo_inv_id = trim((string) $qbo_inv_id);
+		if ($qbo_inv_id === '' || $qbo_inv_id === '0') {
+			return 0;
+		}
+
+		// Backward-compatible path below matches the Id inside the serialized '_mw_qbo_sync_ord_details'
+		// meta. Pin SyncAs="Invoice" (which is serialized immediately after Id) so a numerically-equal
+		// SalesReceipt/Estimate Id can't be matched if the store switched sync modes.
+		$serialized_fragment = '"Id";s:' . strlen($qbo_inv_id) . ':"' . $qbo_inv_id . '";s:6:"SyncAs";s:7:"Invoice";';
+
+		if (!$this->is_hpos_enabled()) {
+			return $this->get_wc_order_id_from_qbo_invoice_id_legacy($qbo_inv_id, $serialized_fragment);
+		}
+
+		// Fast path: dedicated, indexable meta key (orders synced after #359).
+		$orders = wc_get_orders(array(
+			'meta_query' => array(
+				array(
+					'key' => '_mw_qbo_sync_qbo_inv_id',
+					'value' => $qbo_inv_id,
+					'compare' => '=',
+				),
+			),
+			'limit' => 1,
+			'return' => 'ids',
+		));
+		if (!empty($orders)) {
+			return (int) $orders[0];
+		}
+
+		$orders = wc_get_orders(array(
+			'meta_query' => array(
+				array(
+					'key' => '_mw_qbo_sync_ord_details',
+					'value' => $serialized_fragment,
+					'compare' => 'LIKE',
+				),
+			),
+			'limit' => 1,
+			'return' => 'ids',
+		));
+		if (!empty($orders)) {
+			return (int) $orders[0];
+		}
+
+		return 0;
+	}
+
+	/**
+	 * Legacy (non-HPOS) half of get_wc_order_id_from_qbo_invoice_id() - postmeta lookup.
+	 *
+	 * @param string $qbo_inv_id          QuickBooks Invoice Id.
+	 * @param string $serialized_fragment '_mw_qbo_sync_ord_details' fragment pinned to SyncAs="Invoice".
+	 * @return int WooCommerce order ID, or 0 if none found.
+	 */
+	private function get_wc_order_id_from_qbo_invoice_id_legacy($qbo_inv_id, $serialized_fragment) {
+		global $wpdb;
+
+		$posts_table    = esc_sql($wpdb->posts);
+		$postmeta_table = esc_sql($wpdb->postmeta);
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table names safely escaped with esc_sql() above
+		$sql = $wpdb->prepare("SELECT p.ID FROM `{$postmeta_table}` pm INNER JOIN `{$posts_table}` p ON p.ID = pm.post_id WHERE pm.meta_key = '_mw_qbo_sync_qbo_inv_id' AND pm.meta_value = %s AND p.post_type = 'shop_order' ORDER BY p.ID DESC LIMIT 1", $qbo_inv_id);
+		$order_id = $this->get_order_id_from_sql_result($sql);
+		if ($order_id) {
+			return $order_id;
+		}
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table names safely escaped with esc_sql() above
+		$sql = $wpdb->prepare("SELECT p.ID FROM `{$postmeta_table}` pm INNER JOIN `{$posts_table}` p ON p.ID = pm.post_id WHERE pm.meta_key = '_mw_qbo_sync_ord_details' AND pm.meta_value LIKE %s AND p.post_type = 'shop_order' ORDER BY p.ID DESC LIMIT 1", '%' . $wpdb->esc_like($serialized_fragment) . '%');
+		return $this->get_order_id_from_sql_result($sql);
+	}
+
+	/**
+	 * Find the WooCommerce order a pulled QuickBooks payment belongs to.
+	 *
+	 * Runs every lookup that could resolve the invoice and verifies each candidate in turn,
+	 * instead of stopping at whatever the first lookup returned. Before this, the DocNumber
+	 * lookup only ran when the Invoice-Id lookup returned 0, so one wrong hit from the Id
+	 * lookup ended the search and the real order was never examined. Refs #428.
+	 *
+	 * @param string|int $qbo_inv_id        QuickBooks Invoice Id.
+	 * @param string     $qbo_inv_doc_no    Invoice DocNumber.
+	 * @param float      $qbo_inv_total_amt Invoice TotalAmt.
+	 * @param array      $rejections        Filled with one readable line per rejected candidate.
+	 * @return int WooCommerce order ID, or 0 when nothing could be confirmed.
+	 */
+	private function resolve_pull_payment_order($qbo_inv_id,$qbo_inv_doc_no,$qbo_inv_total_amt,&$rejections = array()){
+		$rejections     = array();
+		$qbo_inv_id     = trim((string) $qbo_inv_id);
+		$qbo_inv_doc_no = trim((string) $qbo_inv_doc_no);
+		if($qbo_inv_id===''){
+			return 0;
+		}
+
+		$candidates = array();
+		$candidates[] = array('order_id'=>$this->get_wc_order_id_from_qbo_invoice_id($qbo_inv_id),'lookup'=>'QuickBooks Invoice Id');
+
+		if($qbo_inv_doc_no!==''){
+			$candidates[] = array('order_id'=>$this->get_wc_order_id_from_qbo_inv_sr_doc_no($qbo_inv_doc_no),'lookup'=>"DocNumber #{$qbo_inv_doc_no}");
+
+			// The prefix is added on the way out (AddInvoice) and was never removed on the way
+			// back, so a prefixed DocNumber can only resolve to its order once stripped. It is
+			// suppressed under "Use Next QuickBooks Order #", where QuickBooks picks the number -
+			// same condition the push side uses, so the two stay in step.
+			$order_prefix = '';
+			if(!($this->option_checked('mw_wc_qbo_sync_use_qb_next_ord_num_iowon') && !$this->get_qbo_company_setting('is_custom_txn_num_allowed'))){
+				$order_prefix = trim((string) $this->get_option('mw_wc_qbo_sync_order_doc_num_prefix'));
+			}
+			if($order_prefix!=='' && strpos($qbo_inv_doc_no,$order_prefix)===0){
+				$stripped_doc_no = substr($qbo_inv_doc_no,strlen($order_prefix));
+				if($stripped_doc_no!==''){
+					$candidates[] = array('order_id'=>$this->get_wc_order_id_from_qbo_inv_sr_doc_no($stripped_doc_no),'lookup'=>"DocNumber #{$stripped_doc_no} (prefix \"{$order_prefix}\" removed)");
+				}
+			}
+		}
+
+		$checked = array();
+		foreach($candidates as $candidate){
+			$order_id = (int) $candidate['order_id'];
+			if(!$order_id || isset($checked[$order_id])){
+				continue;
+			}
+			$checked[$order_id] = true;
+
+			$reason = '';
+			if($this->verify_pull_payment_order_link($order_id,$qbo_inv_id,$qbo_inv_doc_no,$qbo_inv_total_amt,$reason)){
+				return $order_id;
+			}
+			$rejections[] = "- WooCommerce order id {$order_id}, found by {$candidate['lookup']}: {$reason}";
+		}
+
+		return 0;
+	}
+
+	/**
+	 * Is this WooCommerce order the one the given QuickBooks invoice was created from?
+	 *
+	 * A stored link is authoritative whenever the order carries one. Orders exported by 3.0.3
+	 * and earlier on a store that is not using "Use Next QuickBooks Order #" carry neither
+	 * '_mw_qbo_sync_qbo_inv_id' (written since #359) nor '_mw_qbo_sync_ord_details', so the #373
+	 * guard could never confirm them and every payment against them was rejected. Those are
+	 * matched on evidence instead: the DocNumber this plugin would have sent for the order has
+	 * to equal the invoice DocNumber AND the totals have to agree. Either alone is too weak -
+	 * an order id can coincide with an unrelated DocNumber (#373), and equal totals are common.
+	 * The Id is then written to the order, so the store self-heals onto the exact path. Refs #428.
+	 *
+	 * @param int        $wc_order_id       WooCommerce order ID to check.
+	 * @param string|int $qbo_inv_id        QuickBooks Invoice Id.
+	 * @param string     $qbo_inv_doc_no    Invoice DocNumber.
+	 * @param float      $qbo_inv_total_amt Invoice TotalAmt.
+	 * @param string     $reason            Filled with why the order was turned down.
+	 * @return bool
+	 */
+	private function verify_pull_payment_order_link($wc_order_id,$qbo_inv_id,$qbo_inv_doc_no,$qbo_inv_total_amt,&$reason = ''){
+		$reason         = '';
+		$wc_order_id    = (int) $wc_order_id;
+		$qbo_inv_id     = trim((string) $qbo_inv_id);
+		$qbo_inv_doc_no = trim((string) $qbo_inv_doc_no);
+		if(!$wc_order_id || $qbo_inv_id===''){
+			$reason = 'no order to check';
+			return false;
+		}
+
+		$stored_inv_id = trim((string) $this->get_order_meta_hpos($wc_order_id,'_mw_qbo_sync_qbo_inv_id',true));
+		if($stored_inv_id!=='' && $stored_inv_id!=='0'){
+			if($stored_inv_id===$qbo_inv_id){
+				return true;
+			}
+			$reason = "already linked to QuickBooks Invoice Id #{$stored_inv_id}";
+			return false;
+		}
+
+		$ord_details = $this->get_order_meta_hpos($wc_order_id,'_mw_qbo_sync_ord_details',true);
+		if(is_array($ord_details) && isset($ord_details['Id'])){
+			$stored_txn_id = trim((string) $ord_details['Id']);
+			if($stored_txn_id!=='' && $stored_txn_id!=='0'){
+				$stored_sync_as = (isset($ord_details['SyncAs']) && trim((string) $ord_details['SyncAs'])!=='')?trim((string) $ord_details['SyncAs']):'Invoice';
+				if($stored_sync_as!=='Invoice'){
+					$reason = "linked to QuickBooks {$stored_sync_as} Id #{$stored_txn_id}, not to an invoice";
+					return false;
+				}
+				if($stored_txn_id===$qbo_inv_id){
+					$this->store_pull_payment_qbo_invoice_id($wc_order_id,$qbo_inv_id);
+					return true;
+				}
+				$reason = "already linked to QuickBooks Invoice Id #{$stored_txn_id}";
+				return false;
+			}
+		}
+
+		$expected_doc_no = $this->get_expected_qbo_doc_number_for_order($wc_order_id);
+		if($qbo_inv_doc_no==='' || $expected_doc_no===''){
+			$reason = 'no QuickBooks Invoice Id stored on the order, and no DocNumber to match it on';
+			return false;
+		}
+		if($expected_doc_no!==$qbo_inv_doc_no){
+			$reason = "no QuickBooks Invoice Id stored on the order, and it would have been sent as DocNumber #{$expected_doc_no}, not #{$qbo_inv_doc_no}";
+			return false;
+		}
+
+		$order = wc_get_order($wc_order_id);
+		if(!is_object($order)){
+			$reason = 'order could not be loaded';
+			return false;
+		}
+
+		// Compared in whole cents. abs($a - $b) > 0.01 does not hold at its own boundary: a
+		// genuine one-cent gap evaluates to 0.010000000000005 in binary floating point, so the
+		// documented "within 0.01" tolerance rejected the very case it was written to allow.
+		// Refs #428
+		$order_total   = (float) $order->get_total();
+		$order_cents   = (int) round($order_total * 100);
+		$invoice_cents = (int) round(((float) $qbo_inv_total_amt) * 100);
+		if(abs($order_cents - $invoice_cents) > 1){
+			$reason = "no QuickBooks Invoice Id stored on the order, and its total (".wc_format_decimal($order_total,2).") does not match the invoice total (".wc_format_decimal((float) $qbo_inv_total_amt,2).")";
+			return false;
+		}
+
+		$this->store_pull_payment_qbo_invoice_id($wc_order_id,$qbo_inv_id);
+		return true;
+	}
+
+	/**
+	 * The DocNumber this plugin would send to QuickBooks for an order.
+	 *
+	 * Mirrors AddInvoice's construction - order number (or id) with the configured prefix, unless
+	 * "Use Next QuickBooks Order #" is on and the company allows no custom transaction numbers,
+	 * in which case QuickBooks chose the number and only the stored meta knows it. Refs #428.
+	 *
+	 * @param int $order_id WooCommerce order ID.
+	 * @return string DocNumber, or '' when it cannot be determined.
+	 */
+	private function get_expected_qbo_doc_number_for_order($order_id){
+		$order_id = (int) $order_id;
+		if(!$order_id){
+			return '';
+		}
+
+		if($this->option_checked('mw_wc_qbo_sync_use_qb_next_ord_num_iowon') && !$this->get_qbo_company_setting('is_custom_txn_num_allowed')){
+			return trim((string) $this->get_order_meta_hpos($order_id,'_mw_qbo_sync_ord_doc_no',true));
+		}
+
+		$wc_inv_no = $this->get_woo_ord_number_from_order($order_id);
+		$doc_no    = (!empty($wc_inv_no)) ? trim((string) $wc_inv_no) : (string) $order_id;
+		if($doc_no===''){
+			return '';
+		}
+
+		$order_prefix = trim((string) $this->get_option('mw_wc_qbo_sync_order_doc_num_prefix'));
+		if($order_prefix!==''){
+			$doc_no = $order_prefix . $doc_no;
+		}
+
+		return $doc_no;
+	}
+
+	/**
+	 * Record the QBO Invoice Id on an order so the next payment pull matches it exactly.
+	 *
+	 * Backfills the key AddInvoice has written since #359 onto orders exported before it existed,
+	 * so a store only pays the DocNumber-plus-total evidence check once per order. Refs #428.
+	 *
+	 * @param int        $wc_order_id WooCommerce order ID.
+	 * @param string|int $qbo_inv_id  QuickBooks Invoice Id.
+	 * @return void
+	 */
+	private function store_pull_payment_qbo_invoice_id($wc_order_id,$qbo_inv_id){
+		$wc_order_id = (int) $wc_order_id;
+		$qbo_inv_id  = trim((string) $qbo_inv_id);
+		if(!$wc_order_id || $qbo_inv_id==='' || $qbo_inv_id==='0'){
+			return;
+		}
+
+		if($this->is_hpos_enabled()){
+			$order = wc_get_order($wc_order_id);
+			if(is_object($order)){
+				$order->update_meta_data('_mw_qbo_sync_qbo_inv_id',$qbo_inv_id);
+				$order->save();
+			}
+			return;
+		}
+
+		update_post_meta($wc_order_id,'_mw_qbo_sync_qbo_inv_id',$qbo_inv_id);
 	}
 
 	public function Qbo_Pull_Payment($payment_info){
@@ -7055,6 +8770,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 					$qbo_inv_doc_no = '';
 					$qbo_inv_balance = 0;
 					$qbo_inv_total_amt = 0;
+					$_pp_rejections = array();
 					//$this->_p($qbo_inv_id,true);
 					
 					if($qbo_inv_id){
@@ -7066,12 +8782,18 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 							$qbo_inv_balance = $invoices_data[0]->getBalance();
 							$qbo_inv_total_amt = $invoices_data[0]->getTotalAmt();
 							//$this->_p($qbo_inv_doc_no);
-							$wc_inv_id = $this->get_wc_order_id_from_qbo_inv_sr_doc_no($qbo_inv_doc_no);
+							// Try every lookup that could resolve this invoice, in order of how much
+							// the match is trusted, and verify each candidate before acting on it. The
+							// verification (#373) stays, but a rejected candidate no longer ends the
+							// search: it used to, because the DocNumber lookup only ran when the Id
+							// lookup returned 0, so one wrong hit from the Id lookup hid the real
+							// order. Refs #428.
+							$wc_inv_id = $this->resolve_pull_payment_order($qbo_inv_id,$qbo_inv_doc_no,$qbo_inv_total_amt,$_pp_rejections);
 						}
 					}
 					
 					if($wc_inv_id){
-						$order = get_post($wc_inv_id);
+						$order = $this->is_hpos_enabled() ? wc_get_order($wc_inv_id) : get_post($wc_inv_id);
 						$invoice_data = $this->get_wc_order_details_from_order($wc_inv_id,$order);
 						if(is_object($order) && !empty($order)){
 							$order_status = $this->get_hpos_order_status($order);
@@ -7180,19 +8902,21 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 									$order_note = sprintf( __('Order status changed from %s to %s','mw_wc_qbo_sync'), $old_status, $new_status );
 									$order_note.=PHP_EOL;
 									$order_note.='Payment Pull - MyWorks WooCommerce Sync for QuickBooks Online';
-									$order->add_order_note($order_note);
 
+									$wc_order_num = $order->get_order_number();
 									$log_title.=$webhook_log_txt."Import Payment #$qbo_payment_id\n";
-									$log_details.="Payment #$qbo_payment_id has been imported, WooCommerce Order #{$qbo_inv_doc_no}";
+									$log_details.="Payment #$qbo_payment_id has been imported, WooCommerce Order #{$wc_order_num}";
 
 									$log_status = 1;
 									$this->save_log($log_title,$log_details,'Payment',$log_status,true,'Add');
 									$this->save_payment_id_map($post_id,$qbo_payment_id,1);
+
+									$order->add_order_note($order_note);
 									
 									//return $post_id;
 								}else{
 									$log_title.=$webhook_log_txt."Import Payment Error #$qbo_payment_id\n";
-									$log_details = "WooCommerce Order #{$qbo_inv_doc_no}\n";
+									$log_details = "WooCommerce Order #{$qbo_inv_doc_no} [wc_id:{$wc_inv_id}]\n";
 									if(isset($post_data['wp_error'])){
 										$log_details.="Error:$wp_err_txt";
 									}else{
@@ -7203,10 +8927,21 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 								}
 							}
 						}
+					}elseif($qbo_inv_id){
+						// No WC order matched this QBO invoice — log instead of failing silently (issue #359).
+						// Name the orders that were found and why each was turned down, so "No matching
+						// WooCommerce order" against an order that plainly exists is diagnosable from the
+						// sync log alone rather than from a database session. Refs #428.
+						$_pp_log_details = "No matching WooCommerce order for QuickBooks Invoice Id #{$qbo_inv_id}".($qbo_inv_doc_no!==''?" / DocNumber #{$qbo_inv_doc_no}":'');
+						if(!empty($_pp_rejections)){
+							$_pp_log_details.= PHP_EOL.'Checked:'.PHP_EOL.implode(PHP_EOL,$_pp_rejections);
+						}
+						$this->save_log($webhook_log_txt."Import Payment #$qbo_payment_id",$_pp_log_details,'Payment',0);
+						unset($_pp_log_details);
 					}
-				}				
+				}
 			}
-			
+
 		}
 	}
 
@@ -7395,6 +9130,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		$success = update_post_meta($wc_product_id, '_cogs_total_value', $new_cost);
 		
 		if (!$success) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log, QITStandard.PHP.DebugCode.DebugFunctionFound -- Legitimate error logging
 			error_log("Failed to update cost for product ID: {$wc_product_id}");
 			return $wc_product_id;
 		}
@@ -7424,6 +9160,212 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			'name' => $product_name ?: '',
 			'sku' => $product_sku ?: ''
 		];
+	}
+
+	/**
+	 * Read a WooCommerce product's manufacturer part number.
+	 *
+	 * WooCommerce 11.4 promoted _mpn to an internal product property reached through
+	 * get_mpn()/set_mpn(). Reading it with get_meta() still returns the value there but
+	 * raises a doing_it_wrong notice, so prefer the getter and fall back to the meta key
+	 * only on older WooCommerce, which has no getter. Refs #464
+	 *
+	 * @param int $wc_product_id WooCommerce product or variation id.
+	 * @return string The MPN, or '' when the product has none.
+	 */
+	public function get_wc_product_mpn($wc_product_id){
+		$wc_product_id = (int) $wc_product_id;
+		if($wc_product_id <= 0 || !function_exists('wc_get_product')){
+			return '';
+		}
+
+		$product = wc_get_product($wc_product_id);
+		if(!is_object($product)){
+			return '';
+		}
+
+		if(method_exists($product,'get_mpn')){
+			return (string) $product->get_mpn();
+		}
+
+		return (string) $product->get_meta('_mpn');
+	}
+
+	/**
+	 * Write a WooCommerce product or variation MPN.
+	 *
+	 * Through the CRUD API, not update_post_meta(). WooCommerce 11.4 made _mpn an internal
+	 * product property, and its own documentation says a direct meta write bypasses the
+	 * product save logic and the lookup-table updates; reading or writing it with
+	 * get_meta()/update_meta_data() on 11.4 also raises doing_it_wrong. Going through the
+	 * setter leaves all of that to WooCommerce, and because CRUD persists only changed
+	 * properties the save writes the MPN and nothing else.
+	 *
+	 * The caches are cleared first: the caller has just written this product's meta rows
+	 * directly through save_wp_post(), so a product object built from a stale cache here
+	 * would carry pre-write values and save() would put them back. Mirrors the
+	 * method_exists() pattern in get_wc_product_mpn() for versions before 11.4. Refs #464
+	 *
+	 * @param int    $wc_product_id WooCommerce product or variation id.
+	 * @param string $mpn           Value to store.
+	 * @return bool True when the product was loaded and saved.
+	 */
+	public function set_wc_product_mpn($wc_product_id,$mpn){
+		$wc_product_id = (int) $wc_product_id;
+		if($wc_product_id <= 0 || !function_exists('wc_get_product')){
+			return false;
+		}
+
+		clean_post_cache($wc_product_id);
+		if(function_exists('wc_delete_product_transients')){
+			wc_delete_product_transients($wc_product_id);
+		}
+
+		$product = wc_get_product($wc_product_id);
+		if(!is_object($product)){
+			return false;
+		}
+
+		// QuickBooks only ever holds the normalised form of an MPN - trimmed and cut to the
+		// 100 characters it stores - so a WooCommerce value that the push would turn into what
+		// QuickBooks sent back is not a change, it is the same part number seen through that
+		// limit. Writing it back would shorten a longer MPN on every pull of a product nobody
+		// had edited, and the merchant would never be told. Skipping also spares the save, the
+		// hooks it fires and the deferred parent sync whenever a pull brings nothing new. A
+		// genuine edit on the QuickBooks side is not equal to what the push would send and
+		// still lands.
+		//
+		// The comparison normalises one side only. Normalising the incoming value too would
+		// cut a 101-character MPN at a space and then trim that space away, so the two sides
+		// would differ by one character and the full WooCommerce value would be overwritten by
+		// the short one - the very loss this guard exists to prevent. What QuickBooks holds is
+		// the thing to compare against, exactly as it holds it - trimmed only, never cut, so an
+		// item pushed before the normaliser dropped a trailing space still compares equal.
+		// Refs #464
+		$mw_qbo_sync_current_mpn = method_exists($product,'get_mpn')?(string) $product->get_mpn():(string) $product->get_meta('_mpn');
+		if($mw_qbo_sync_current_mpn !== '' && $this->normalise_mpn_for_qbo($mw_qbo_sync_current_mpn) === trim((string) $mpn)){
+			return true;
+		}
+
+		if(method_exists($product,'set_mpn')){
+			$product->set_mpn((string) $mpn);
+		}else{
+			$product->update_meta_data('_mpn',(string) $mpn);
+		}
+
+		// $product->save() fires woocommerce_update_product, which the plugin hooks to push the
+		// product straight back to QuickBooks. That would re-export the item we are importing,
+		// and save_item_map() has not run yet, so the push would find no mapping and could
+		// create a duplicate QuickBooks item.
+		//
+		// A variation needs more than the flag. Its save queues the variable parent through
+		// maybe_defer_product_sync(), and WooCommerce syncs that parent on 'shutdown', saving
+		// it again once the flag has been cleared. The parent id is remembered so the hooks
+		// can refuse it too.
+		$mw_qbo_sync_parent_id = method_exists($product,'get_parent_id')?(int) $product->get_parent_id():0;
+		if($mw_qbo_sync_parent_id && !in_array($mw_qbo_sync_parent_id,self::$mw_qbo_sync_pull_deferred_parents,true)){
+			self::$mw_qbo_sync_pull_deferred_parents[] = $mw_qbo_sync_parent_id;
+		}
+
+		// The flag is cleared in finally, and a save that throws returns false rather than
+		// unwinding the pull: the product and its other fields are already written, and
+		// letting it escape would skip save_item_map() and leave an unmapped product that the
+		// next pull would duplicate - or refuse to import at all, having matched the orphan.
+		// Throwable, not Exception: a hook of someone else's running inside save() can raise
+		// an Error just as easily as a WC_Data_Exception, and the orphan costs the same either
+		// way. The failure is logged, so a fatal is reported rather than swallowed.
+		self::$mw_qbo_sync_pull_writing_product = true;
+		try{
+			$product->save();
+		}catch(Throwable $e){
+			// esc_html() for the same reason as the ambiguity message below: the Log page prints
+			// what it is given as HTML, and an exception raised deep in a save can be carrying
+			// text that came from QuickBooks in the first place.
+			$this->save_log('Import Product Error #'.$wc_product_id,'WooCommerce could not save the MPN: '.esc_html($e->getMessage()),'Product',0);
+
+			return false;
+		}finally{
+			self::$mw_qbo_sync_pull_writing_product = false;
+		}
+
+		return true;
+	}
+
+	/**
+	 * The WooCommerce value that belongs in the QuickBooks item's SKU field.
+	 *
+	 * QuickBooks Online has no manufacturer part number field of its own - it accepts
+	 * ManPartNum and discards it - so a merchant who works in MPNs has to put the MPN
+	 * in the QuickBooks SKU field instead. Settings > Product lets them choose which
+	 * WooCommerce field feeds it. Anything other than an explicit '_mpn' means the SKU,
+	 * so a store that has never saved the setting keeps the behaviour it already had.
+	 *
+	 * The chosen field is used as it stands. An empty MPN sends an empty SKU rather than
+	 * falling back to the WooCommerce SKU, because a silent fallback would put two
+	 * different kinds of value in one QuickBooks field and make matching unreliable -
+	 * and that is already what an empty SKU does today. Refs #464
+	 *
+	 * @param int    $wc_product_id WooCommerce product or variation id.
+	 * @param string $sku           The WooCommerce SKU already read by the caller.
+	 * @return string Value for setSku(), capped at the 100 characters QuickBooks allows.
+	 */
+	public function get_wc_product_push_sku($wc_product_id,$sku){
+		if(!$this->push_sku_source_is_mpn()){
+			return $sku;
+		}
+
+		return $this->normalise_mpn_for_qbo($this->get_wc_product_mpn($wc_product_id));
+	}
+
+	/**
+	 * An MPN as QuickBooks will hold it once pushed into the item's SKU field.
+	 *
+	 * Shared so that matching compares what was actually stored. Automap reading the full
+	 * WooCommerce value while QuickBooks holds a cut one means a long part number can never
+	 * re-match, and a replacement automap run clears pairs before rebuilding them - so it
+	 * would drop a working pair and fail to recreate it.
+	 *
+	 * mb_substr, not substr: the QuickBooks limit is 100 characters, and cutting an accented
+	 * part number at 100 bytes can split one in half. WordPress polyfills mb_substr in
+	 * wp-includes/compat.php, so it is always available. Refs #464
+	 *
+	 * Trimmed again after the cut: a cut can end on a space, and QuickBooks does not hand that
+	 * space back, so every comparison against what it returns would otherwise miss.
+	 *
+	 * @param string $mpn Raw WooCommerce MPN.
+	 * @return string Trimmed and cut to 100 characters, or '' when there is none.
+	 */
+	public function normalise_mpn_for_qbo($mpn){
+		$mpn = trim((string) $mpn);
+
+		return ($mpn === '')?'':trim(mb_substr($mpn,0,100,'UTF-8'));
+	}
+
+	/**
+	 * Upper-case an MPN for a case-insensitive comparison. mbstring is not required by the
+	 * plugin and WordPress does not polyfill mb_strtoupper(), so without it only ASCII letters
+	 * are folded. Refs #464
+	 *
+	 * @param string $mpn
+	 * @return string
+	 */
+	private function mpn_upper($mpn){
+		$mpn = (string) $mpn;
+		return (function_exists('mb_strtoupper'))?mb_strtoupper($mpn,'UTF-8'):strtoupper($mpn);
+	}
+
+	/**
+	 * Is the WooCommerce MPN, rather than the SKU, the counterpart of the QuickBooks item SKU?
+	 *
+	 * One setting answers this for both directions: the push fills the QuickBooks SKU from the
+	 * chosen field, the pull writes the QuickBooks SKU back into it, and matching in either
+	 * direction compares on it. Anything other than an explicit '_mpn' means the SKU, so a
+	 * store that has never saved the setting keeps the behaviour it already had. Refs #464
+	 *
+	 * @return bool
+	 */
+	public function push_sku_source_is_mpn(){
+		return ($this->get_option('mw_wc_qbo_sync_product_push_qsku_field') == '_mpn');
 	}
 
 	private function logCostUpdate($wc_product_id, $qbo_product_id, $old_cost, $new_cost, $is_variation, $product_info) {
@@ -7668,7 +9610,16 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$wc_product_meta['_tax_status'] = $_tax_status;
 			}			
 			
-			$wc_product_meta['_sku'] = $sku;
+			// The QuickBooks SKU goes into whichever WooCommerce field the setting pairs with
+			// it. In MPN mode the WooCommerce SKU is left alone, because the store has said
+			// that QuickBooks field holds a part number and copying it into _sku would
+			// overwrite a real SKU with one; nothing else fills _sku, so a product the pull
+			// creates in MPN mode arrives without a SKU. The MPN is written after the post is
+			// saved instead of here - WooCommerce 11.4 made _mpn a product property that a
+			// direct meta write does not update properly. Refs #464
+			if(!$this->push_sku_source_is_mpn()){
+				$wc_product_meta['_sku'] = $sku;
+			}
 			
 			$_price = ($Item->countUnitPrice())?$Item->getUnitPrice():'';			
 			$wc_product_meta['_regular_price'] = $_price;
@@ -7826,6 +9777,20 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			$l_av = 'Add';
 			if(!$is_wp_error && (int) $return){
 				$post_id = (int) $return;
+
+				// The other half of the pairing above. An empty QuickBooks SKU is not written
+				// over an existing MPN on an update: a blank means QuickBooks holds nothing
+				// here, not that WooCommerce should be cleared - the same distinction the push
+				// side needs. Variations go through this branch too. Refs #464
+				if($this->push_sku_source_is_mpn() && (string) $sku !== ''){
+					if(!$this->set_wc_product_mpn($post_id,$sku)){
+						// The rest of the import stands; only the MPN is missing. Said plainly
+						// rather than left to look like a clean import, because the success log
+						// below is written either way and nothing retries this on its own.
+						$this->save_log($webhook_log_txt.'Import Product Error #'.$qbo_product_id,'The '.strtolower($wpv_txt).' was imported but its MPN could not be saved - WooCommerce could not load or would not save '.$wpv_txt.' #'.$post_id.'. Everything else on the product is up to date, and the next sync of this item will try the MPN again.','Product',0);
+					}
+				}
+
 				if($is_update){
 					$log_title.=$webhook_log_txt."Import Product Update #$qbo_product_id\n";
 					$log_details.="Product #$qbo_product_id has been updated, WooCommerce {$wpv_txt} ID is #$post_id";
@@ -7932,12 +9897,79 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		}
 
 		$sku = (string) $sku;
+		// $sku here is the QuickBooks item's SKU, so it is looked for in whichever WooCommerce
+		// field the setting pairs with it. Matching a part number against _sku would pair the
+		// item with an unrelated product that happens to carry it as a SKU, and that product
+		// has no mapping, so Qbo_Pull_Product() would stop with "Sku or name matched but not
+		// mapped" and the real item could never be imported. Mapping is tried above and name
+		// matching still follows this. Refs #464
 		if(!$is_exists && $sku!=''){
-			$sql = $wpdb->prepare("SELECT `meta_id` , `post_id` FROM {$wpdb->postmeta} WHERE `meta_key` = '_sku' AND `meta_value` = %s AND `meta_value`  !='' ",$sku);
-			$check_product = $this->get_row($sql);
-			if(is_array($check_product) && !empty($check_product)){
+			$is_mpn_field = $this->push_sku_source_is_mpn();
+			$sku_meta_key = ($is_mpn_field)?'_mpn':'_sku';
+			$sku_field_label = ($is_mpn_field)?'MPN':'SKU';
+
+			// MPN mode compares the normalised form on both sides. The push sends the MPN
+			// trimmed and cut to the 100 characters QuickBooks stores, so a longer part number
+			// sits there in cut form while WooCommerce still holds it whole, and a raw
+			// comparison would never pair the two again. Unmatched and under a different name,
+			// the item is then imported as a second product carrying a part number the first
+			// one already has. SKU mode compares the column exactly as it always has.
+			// Refs #464
+			$sku_match_value = ($is_mpn_field)?$this->normalise_mpn_for_qbo($sku):$sku;
+
+			// Two rows are read rather than one. WooCommerce rejects a duplicate SKU, so for
+			// _sku the second row cannot exist and this behaves exactly as the single-row read
+			// it replaces. It enforces nothing of the kind for MPN, so two products can share
+			// a part number - and then there is no way to tell which one the QuickBooks item
+			// belongs to. Binding it to whichever row the database happened to return first
+			// would silently map the wrong product, so an ambiguous match is refused and
+			// logged; the pull falls through to name matching and, failing that, imports the
+			// item as a new product, which a merchant can see and correct. Refs #464
+			// Joined to the posts table so a trashed product cannot take part. On its own a
+			// trashed row would block the import outright - it is returned, it has no mapping,
+			// and the pull stops - and it would also make a live product's value look
+			// ambiguous. The name matcher below already excludes the same statuses.
+			// Products are counted, not meta rows: a product carrying the same value twice (an
+			// older extension can add a second _mpn row) is one product, not an ambiguous match.
+			$check_products = array();
+			if($sku_match_value !== '' && !$is_mpn_field){
+				$check_products = $this->get_data($wpdb->prepare("SELECT DISTINCT pm.`post_id` FROM {$wpdb->postmeta} pm INNER JOIN {$wpdb->posts} p ON p.`ID` = pm.`post_id` WHERE pm.`meta_key` = %s AND pm.`meta_value` = %s AND pm.`meta_value` != '' AND p.`post_type` IN('product','product_variation') AND p.`post_status` NOT IN('auto-draft','trash') LIMIT 2 ",$sku_meta_key,$sku_match_value));
+			}elseif($sku_match_value !== '' && $is_mpn_field){
+				// The normalised value is the trimmed start of what WooCommerce holds, so it is a
+				// substring of every candidate: SQL narrows to those and the final comparison runs
+				// through normalise_mpn_for_qbo(), the exact rule the push applied. MySQL TRIM()
+				// removes spaces only, so doing the trim in SQL missed an MPN saved with a stray
+				// tab or newline, which the push had sent trimmed, and imported a duplicate.
+				// Upper-casing both sides keeps the case-insensitive match the column collation
+				// gave the old query.
+				$mpn_rows = $this->get_data($wpdb->prepare("SELECT pm.`post_id` , pm.`meta_value` FROM {$wpdb->postmeta} pm INNER JOIN {$wpdb->posts} p ON p.`ID` = pm.`post_id` WHERE pm.`meta_key` = %s AND LOCATE(%s, pm.`meta_value`) > 0 AND p.`post_type` IN('product','product_variation') AND p.`post_status` NOT IN('auto-draft','trash') ",$sku_meta_key,$sku_match_value));
+				$mpn_match_upper = $this->mpn_upper($sku_match_value);
+				$mpn_post_ids = array();
+				if(is_array($mpn_rows)){
+					foreach($mpn_rows as $mpn_row){
+						if($this->mpn_upper($this->normalise_mpn_for_qbo($mpn_row['meta_value'])) === $mpn_match_upper){
+							$mpn_post_ids[(int) $mpn_row['post_id']] = true;
+						}
+					}
+				}
+				foreach(array_keys($mpn_post_ids) as $mpn_post_id){
+					$check_products[] = array('post_id' => $mpn_post_id);
+				}
+			}
+
+			if(is_array($check_products) && count($check_products) > 1){
+				$this->save_log(
+					'Import Product Error #'.$qbo_product_id,
+					// esc_html() here, not at the echo: the Log page prints the formatted message
+					// as HTML on purpose, because the formatter builds its own links into it, so
+					// a QuickBooks SKU carrying markup has to be made safe as it goes in.
+					'More than one WooCommerce product has the '.$sku_field_label.' "'.esc_html($sku).'", so it is not clear which one this QuickBooks item belongs to. It was not matched on '.$sku_field_label.'. Give the products different values, or map this item on Map > Product.',
+					'Product',
+					0
+				);
+			}elseif(is_array($check_products) && count($check_products) == 1){
 				$is_exists = true;
-				$wc_product_id = $check_product['post_id'];
+				$wc_product_id = $check_products[0]['post_id'];
 			}
 		}
 
@@ -8218,12 +10250,27 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 	//06-06-2017
 	public function VariationUpdateQboInventory($inventory_data){
 		if($this->is_connected()){
-			if(!$this->get_qbo_company_info('is_sku_enabled')){
-				return false;
-			}
 			global $wpdb;
 			$wc_inventory_id = (int) $this->get_array_isset($inventory_data,'wc_inventory_id',0);
 			$manual = $this->get_array_isset($inventory_data,'manual',false);
+			
+			// Every bail-out below logs on the automatic path too. They used to be silent unless the
+			// push was manual, so a merchant saving a product saw no log row at all and had no way to
+			// tell a skipped push from a working one (#437).
+			if(!$this->get_qbo_company_info('is_sku_enabled')){
+			// This reads false both when QuickBooks says the preference is off and when nothing could
+			// be read at all. get_qbo_company_info() gives up on a missing company-info object as well
+			// as on a lost connection, so both are tested here along with the preferences - otherwise an
+			// unreadable company info is reported as a setting the merchant should go and change.
+			// Refs #437
+				$mw_qbo_sync_prf = $this->qbo_company_preferences;
+				if(!$this->is_connected() || !$this->qbo_company_info || !$mw_qbo_sync_prf || !$mw_qbo_sync_prf->countProductAndServicesPrefs()){
+					$this->save_log('Export Variation Inventory Error #'.$wc_inventory_id,'Inventory was not sent because the QuickBooks company settings could not be read, so whether quantity tracking is on could not be established. This is usually temporary, but the push is not retried on its own: once QuickBooks is reachable, check the quantity in WooCommerce is still the one you want - a pull from QuickBooks may have overwritten it in the meantime - then send it from Push > Inventory Levels. Re-saving the product does not resend it, because the quantity has not changed since the last save.','Inventory',0);
+				}else{
+					$this->save_log('Export Variation Inventory Error #'.$wc_inventory_id,'Inventory was not sent because "Track quantity on hand" is turned off in QuickBooks. Turn it on in QuickBooks under Settings > Account and settings > Sales > Products and services.','Inventory',0);
+				}
+				return false;
+			}
 			if($wc_inventory_id){
 				$ext_log = '';
 				$variation = get_post($wc_inventory_id);
@@ -8256,9 +10303,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$_stock = (isset($variation_meta['_stock'][0]))?$variation_meta['_stock'][0]:0;
 
 				if($_manage_stock!='yes'){
-					if($manual){
-						$this->save_log('Export Variation Inventory Error #'.$wc_inventory_id,'Invalid Woocommerce inventory. ','Inventory',0);
-					}
+					$this->save_log('Export Variation Inventory Error #'.$wc_inventory_id,'Inventory was not sent because Manage Stock is not enabled on this variation in WooCommerce.','Inventory',0);
 					return false;
 				}
 				
@@ -8275,9 +10320,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 					$quickbook_product_id = (int) $map_data['quickbook_product_id'];
 				}
 				if(!$quickbook_product_id){
-					if($manual){
-						$this->save_log('Export Variation Inventory Error #'.$wc_inventory_id,'QuickBooks inventory not found. ','Inventory',0);
-					}
+					$this->save_log('Export Variation Inventory Error #'.$wc_inventory_id,'This variation is not mapped to a QuickBooks product, so its inventory was not sent. Map it in MyWorks Sync > Map > Variation.','Inventory',0);
 					return false;
 				}
 
@@ -8289,8 +10332,17 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$items = $ItemService->query($Context, $realm, $sql);
 
 				if(!$items || empty($items)){
-					if($manual){
-						$this->save_log('Export Variation Inventory Error #'.$wc_inventory_id,'Invalid QuickBooks inventory. ','Inventory',0);
+				// The query asks for Type = 'Inventory', so an empty result means either the item is not
+				// an inventory product or the call to QuickBooks failed. Only the first is something the
+				// merchant can act on - report the QuickBooks error for the second rather than telling
+				// them to change an item type that may be correct. Refs #437
+					// lastError() always returns a formatted string, even with no error, so it cannot be
+					// the test: the service's own error state is.
+					if($items === false || $ItemService->hasErrors()){
+						$mw_qbo_sync_item_err = trim($ItemService->errorCode().' '.$ItemService->errorText());
+						$this->save_log('Export Variation Inventory Error #'.$wc_inventory_id,'Inventory was not sent because QuickBooks could not be asked about the mapped product. QuickBooks said: '.$mw_qbo_sync_item_err,'Inventory',0);
+					}else{
+						$this->save_log('Export Variation Inventory Error #'.$wc_inventory_id,'The mapped QuickBooks product is not an inventory product, so its quantity could not be updated. A product has to be created in QuickBooks as an inventory product for its quantity to sync.','Inventory',0);
 					}
 					return false;
 				}
@@ -8336,12 +10388,25 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 	//09-05-2017
 	public function UpdateQboInventory($inventory_data){		
 		if($this->is_connected()){
-			if(!$this->get_qbo_company_info('is_sku_enabled')){
-				return false;
-			}
 			global $wpdb;
 			$wc_inventory_id = (int) $this->get_array_isset($inventory_data,'wc_inventory_id',0);
 			$manual = $this->get_array_isset($inventory_data,'manual',false);
+			
+			// Log on the automatic path too, not just manual pushes — see VariationUpdateQboInventory (#437).
+			if(!$this->get_qbo_company_info('is_sku_enabled')){
+			// This reads false both when QuickBooks says the preference is off and when nothing could
+			// be read at all. get_qbo_company_info() gives up on a missing company-info object as well
+			// as on a lost connection, so both are tested here along with the preferences - otherwise an
+			// unreadable company info is reported as a setting the merchant should go and change.
+			// Refs #437
+				$mw_qbo_sync_prf = $this->qbo_company_preferences;
+				if(!$this->is_connected() || !$this->qbo_company_info || !$mw_qbo_sync_prf || !$mw_qbo_sync_prf->countProductAndServicesPrefs()){
+					$this->save_log('Export Inventory Error #'.$wc_inventory_id,'Inventory was not sent because the QuickBooks company settings could not be read, so whether quantity tracking is on could not be established. This is usually temporary, but the push is not retried on its own: once QuickBooks is reachable, check the quantity in WooCommerce is still the one you want - a pull from QuickBooks may have overwritten it in the meantime - then send it from Push > Inventory Levels. Re-saving the product does not resend it, because the quantity has not changed since the last save.','Inventory',0);
+				}else{
+					$this->save_log('Export Inventory Error #'.$wc_inventory_id,'Inventory was not sent because "Track quantity on hand" is turned off in QuickBooks. Turn it on in QuickBooks under Settings > Account and settings > Sales > Products and services.','Inventory',0);
+				}
+				return false;
+			}
 			if($wc_inventory_id){
 				$ext_log = '';
 				$_product = wc_get_product( $wc_inventory_id );
@@ -8365,9 +10430,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$_stock = (isset($product_meta['_stock'][0]))?$product_meta['_stock'][0]:0;
 
 				if($_manage_stock!='yes'){
-					if($manual){
-						$this->save_log('Export Inventory Error #'.$wc_inventory_id,'Invalid Woocommerce inventory. ','Inventory',0);
-					}
+					$this->save_log('Export Inventory Error #'.$wc_inventory_id,'Inventory was not sent because Manage Stock is not enabled on this product in WooCommerce.','Inventory',0);
 					return false;
 				}
 
@@ -8385,9 +10448,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				}
 				
 				if(!$quickbook_product_id){
-					if($manual){
-						$this->save_log('Export Inventory Error #'.$wc_inventory_id,'QuickBooks inventory not found. ','Inventory',0);
-					}
+					$this->save_log('Export Inventory Error #'.$wc_inventory_id,'This product is not mapped to a QuickBooks product, so its inventory was not sent. Map it in MyWorks Sync > Map > Products.','Inventory',0);
 					return false;
 				}
 
@@ -8399,8 +10460,17 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$items = $ItemService->query($Context, $realm, $sql);
 				
 				if(!$items || empty($items)){
-					if($manual){
-						$this->save_log('Export Inventory Error #'.$wc_inventory_id,'Invalid QuickBooks inventory. ','Inventory',0);
+				// The query asks for Type = 'Inventory', so an empty result means either the item is not
+				// an inventory product or the call to QuickBooks failed. Only the first is something the
+				// merchant can act on - report the QuickBooks error for the second rather than telling
+				// them to change an item type that may be correct. Refs #437
+					// lastError() always returns a formatted string, even with no error, so it cannot be
+					// the test: the service's own error state is.
+					if($items === false || $ItemService->hasErrors()){
+						$mw_qbo_sync_item_err = trim($ItemService->errorCode().' '.$ItemService->errorText());
+						$this->save_log('Export Inventory Error #'.$wc_inventory_id,'Inventory was not sent because QuickBooks could not be asked about the mapped product. QuickBooks said: '.$mw_qbo_sync_item_err,'Inventory',0);
+					}else{
+						$this->save_log('Export Inventory Error #'.$wc_inventory_id,'The mapped QuickBooks product is not an inventory product, so its quantity could not be updated. A product has to be created in QuickBooks as an inventory product for its quantity to sync.','Inventory',0);
 					}
 					return false;
 				}
@@ -8445,8 +10515,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 	}
 
 	public function set_show_all_error(){
-		error_reporting(E_ALL);
-		ini_set('display_errors', 'On');
+		// Error display settings are controlled by wp-config.php WP_DEBUG / WP_DEBUG_DISPLAY.
 	}
 
 	//21-02-2017
@@ -8602,7 +10671,9 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 							$QtyOnHand = $Inventory->getQtyOnHand();
 						}
 
-						if($QtyOnHand!=$_stock){
+					// WooCommerce does not support decimal inventory; treat as match if integer parts are equal
+					// to prevent infinite re-sync when QBO has a decimal qty (e.g. QBO=19.8, WC=19)
+					if($QtyOnHand!=$_stock && (int)$QtyOnHand !== (int)$_stock){
 							$_stock = number_format(floatval($_stock),2);
 							//$return = update_post_meta($wc_product_id, '_stock', $QtyOnHand);
 							
@@ -8762,24 +10833,92 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			if(empty($map_data)){
 				$wc_variation_id = (isset($wc_items['variation_id']))?(int) $wc_items['variation_id']:0;
 				if($wc_variation_id){
-					$map_data = $this->get_row($wpdb->prepare("SELECT `quickbook_product_id` AS itemid , `class_id` FROM `".$wpdb->prefix."mw_wc_qbo_sync_variation_pairs` WHERE `wc_variation_id` = %d AND `quickbook_product_id` > 0 ",$wc_variation_id));
+					$map_data = $this->get_row($wpdb->prepare("SELECT `quickbook_product_id` AS itemid , `class_id` , `dimension_ids` AS dimension_id FROM `".$wpdb->prefix."mw_wc_qbo_sync_variation_pairs` WHERE `wc_variation_id` = %d AND `quickbook_product_id` > 0 ",$wc_variation_id));
 				}
-			}
-			
-			if(empty($map_data)){
-				$map_data = $this->get_row($wpdb->prepare("SELECT `quickbook_product_id` AS itemid , `class_id` FROM `".$wpdb->prefix."mw_wc_qbo_sync_product_pairs` WHERE `wc_product_id` = %d AND `quickbook_product_id` > 0 ",$wc_product_id));
-			}
-			
-			//24-05-2017
-			if(!empty($map_data)){
-				$qbo_item_id = (int) $map_data['itemid'];
-				$product_type = $this->get_field_by_val($wpdb->prefix.'mw_wc_qbo_sync_qbo_items','product_type','itemid',$qbo_item_id);
-				$map_data['product_type'] = $product_type;
 			}
 
 			if(empty($map_data)){
-				$qbo_default_product_id = (int) $this->get_option('mw_wc_qbo_sync_default_qbo_item');
-				$map_data = $this->get_row($wpdb->prepare("SELECT `itemid` , `product_type` FROM `".$wpdb->prefix."mw_wc_qbo_sync_qbo_items` WHERE `itemid` = %d ",$qbo_default_product_id));
+				$map_data = $this->get_row($wpdb->prepare("SELECT `quickbook_product_id` AS itemid , `class_id` , `dimension_ids` AS dimension_id FROM `".$wpdb->prefix."mw_wc_qbo_sync_product_pairs` WHERE `wc_product_id` = %d AND `quickbook_product_id` > 0 ",$wc_product_id));
+			}
+			
+			// Track whether the product had an explicit mapping (used for error reason code).
+			$had_mapping = ! empty( $map_data );
+
+			//24-05-2017 — validate cached QBO item; attempt targeted refresh for stale IDs
+			if ( ! empty( $map_data ) ) {
+				$qbo_item_id = (int) $map_data['itemid'];
+				$cached_item = $this->get_row( $wpdb->prepare(
+					"SELECT `itemid`, `product_type` FROM `" . $wpdb->prefix . "mw_wc_qbo_sync_qbo_items` WHERE `itemid` = %d",
+					$qbo_item_id
+				) );
+				if ( ! empty( $cached_item ) ) {
+					$map_data['product_type'] = $cached_item['product_type'];
+				} else {
+					// Case A: mapped QBO item not in local cache → attempt targeted refresh.
+					$refreshed = $this->attempt_stale_item_refresh(
+						$qbo_item_id,
+						$wc_product_id,
+						$wc_variation_id,
+						isset( $wc_items['name'] ) ? $wc_items['name'] : ''
+					);
+					$map_data = $refreshed ? $refreshed : array();
+				}
+			}
+
+			// Map > Rules: fill missing itemid / class_id / dimension_id from rules before defaulting.
+			$_rule_haystack = isset($wc_items['name']) ? (string) $wc_items['name'] : '';
+			if ($_rule_haystack !== '') {
+				$_cur_item_id  = (is_array($map_data) && !empty($map_data['itemid']))      ? (int)    $map_data['itemid']       : 0;
+				$_cur_class_id = (is_array($map_data) && !empty($map_data['class_id']))    ? (string) $map_data['class_id']     : '';
+				$_cur_dim_id   = (is_array($map_data) && !empty($map_data['dimension_id'])) ? (string) $map_data['dimension_id'] : '';
+
+				if ($_cur_item_id < 1 || $_cur_class_id === '' || $_cur_dim_id === '') {
+					$_rule_result = $this->apply_rules_to_line_item($_rule_haystack, $_cur_item_id, $_cur_class_id, $_cur_dim_id);
+
+					if ($_cur_item_id < 1 && (int) $_rule_result['itemid'] > 0) {
+						$_rule_product = $this->get_row($wpdb->prepare(
+							"SELECT `itemid`, `product_type` FROM `" . $wpdb->prefix . "mw_wc_qbo_sync_qbo_items` WHERE `itemid` = %d",
+							(int) $_rule_result['itemid']
+						));
+						if (!empty($_rule_product)) {
+							$map_data = $_rule_product;
+						}
+					}
+					if ($_cur_class_id === '' && $_rule_result['class_id'] !== '') {
+						if (!is_array($map_data)) { $map_data = array(); }
+						$map_data['class_id'] = $_rule_result['class_id'];
+					}
+					if ($_cur_dim_id === '' && $_rule_result['dimension_id'] !== '') {
+						if (!is_array($map_data)) { $map_data = array(); }
+						$map_data['dimension_id'] = $_rule_result['dimension_id'];
+					}
+				}
+			}
+
+			if ( empty( $map_data ) ) {
+				$qbo_default_product_id = (int) $this->get_option( 'mw_wc_qbo_sync_default_qbo_item' );
+				if ( $qbo_default_product_id > 0 ) {
+					$map_data = $this->get_row( $wpdb->prepare(
+						"SELECT `itemid`, `product_type` FROM `" . $wpdb->prefix . "mw_wc_qbo_sync_qbo_items` WHERE `itemid` = %d",
+						$qbo_default_product_id
+					) );
+						}
+			}
+
+			// Case B / A-final: no mapping and no default — record failure for descriptive error.
+			if ( empty( $map_data ) ) {
+				$_item_sku = '';
+				if ( $wc_variation_id > 0 ) {
+					$_item_sku = (string) get_post_meta( $wc_variation_id, '_sku', true );
+				}
+				if ( empty( $_item_sku ) && $wc_product_id > 0 ) {
+					$_item_sku = (string) get_post_meta( $wc_product_id, '_sku', true );
+				}
+				$this->line_item_failures[] = array(
+					'name'   => isset( $wc_items['name'] ) ? $wc_items['name'] : '',
+					'sku'    => $_item_sku,
+					'reason' => $had_mapping ? 'stale_deleted_no_default' : 'unmapped_no_default',
+				);
 			}
 			
 			//24-07-2017
@@ -9195,6 +11334,9 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				
 				$qbo_items_tmp['ItemRef'] = $map_data['itemid'];
 
+				// Per-line-item QuickBooks Service Date source from order item meta; consumed in the sync files (issue #311).
+				$qbo_items_tmp['qb_service_date'] = isset($wc_items['qb_service_date']) ? trim($wc_items['qb_service_date']) : '';
+
 				$qbo_items_tmp['acof_map_product'] = $acof_map_product;
 				//
 				$qbo_items_tmp['qbo_product_type'] = $map_data['product_type'];
@@ -9225,8 +11367,41 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 					
 				}else{
 					$qbo_items_tmp['ClassRef'] = '';
-				}				
-				
+				}
+
+				// Dimension tracking
+				if($this->is_ies_company()){
+					$_dim_val = isset($map_data['dimension_id']) ? (string) $map_data['dimension_id'] : '';
+					if ($_dim_val === '') {
+						$_dim_val = (string) $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+					}
+					// IES Custom Dimension values use "def_id:val_id" format and apply per-line.
+					// Plain Department IDs (no colon) — e.g. on IES-sandbox where Custom Dimensions
+					// GraphQL is unavailable — roll up to setDepartmentRef on the txn header instead.
+					if ($_dim_val !== '' && strpos($_dim_val, ':') !== false) {
+						$qbo_items_tmp['DimensionRef'] = $_dim_val;
+					} else {
+						$qbo_items_tmp['DimensionRef'] = '';
+						if ($_dim_val !== '') {
+							$this->record_txn_dimension_id($_dim_val);
+						}
+					}
+
+					if($this->is_plg_lc_p_l()){
+						$qbo_items_tmp['DimensionRef'] = '';
+					}
+
+				}else{
+					// Non-IES: don't set per-line DimensionRef (QBO API only accepts Department at
+					// transaction header for invoice-style transactions). Instead, accumulate the first
+					// non-empty dimension_id (Department id) so the sync site can apply it via
+					// setDepartmentRef on the transaction header.
+					$qbo_items_tmp['DimensionRef'] = '';
+					if (!empty($map_data['dimension_id'])) {
+						$this->record_txn_dimension_id((string) $map_data['dimension_id']);
+					}
+				}
+
 				//Line Item date
 				if($this->is_plugin_active('woocommerce-appointments') && $this->option_checked('mw_wc_qbo_sync_compt_wapnt_li_date')){
 					if(isset($wc_items['Date']) && !empty($wc_items['Date'])){
@@ -9271,6 +11446,254 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		return $qbcr;
 	}
 	
+	public function get_line_item_rules_data(){
+		if (is_array($this->_line_item_rules_cache)) {
+			return $this->_line_item_rules_cache;
+		}
+
+		global $wpdb;
+		$grouped = array(
+			'line_item' => array(),
+			'discount'  => array(),
+			'shipping'  => array(),
+			'fee'       => array(),
+		);
+
+		$table = $wpdb->prefix . 'mw_wc_qbo_sync_line_item_rules_map';
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Static table name
+		$table_exists = $wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $table));
+		if (!$table_exists) {
+			$this->_line_item_rules_cache = $grouped;
+			return $grouped;
+		}
+
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- only the trusted $wpdb->prefix-derived table name is interpolated; this query has no value placeholders
+		$rows = $wpdb->get_results(
+			"SELECT `id`, `match_field`, `match_value`, `qbo_product_id`, `class_id`, `location_id`, `dimension_ids` AS dimension_id, `sort_order`, `enabled`
+			 FROM `{$table}`
+			 WHERE `enabled` = 1 AND `match_value` <> ''
+			 ORDER BY `sort_order` ASC, `id` ASC",
+			ARRAY_A
+		);
+		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+
+		if (is_array($rows) && !empty($rows)) {
+			foreach ($rows as $row) {
+				$mf = isset($row['match_field']) ? $row['match_field'] : '';
+				if (!isset($grouped[$mf])) {
+					continue;
+				}
+				$grouped[$mf][] = $row;
+			}
+		}
+
+		$this->_line_item_rules_cache = $grouped;
+		return $grouped;
+	}
+
+	public function rule_qbo_product_is_valid($qbo_product_id){
+		$qbo_product_id = (int) $qbo_product_id;
+		if ($qbo_product_id < 1) {
+			return false;
+		}
+		global $wpdb;
+		$cached = $this->get_row($wpdb->prepare(
+			"SELECT `itemid` FROM `" . $wpdb->prefix . "mw_wc_qbo_sync_qbo_items` WHERE `itemid` = %d",
+			$qbo_product_id
+		));
+		return !empty($cached);
+	}
+
+	private function rule_match_haystack($haystack, $needle){
+		$haystack = (string) $haystack;
+		$needle   = (string) $needle;
+		if ($needle === '' || $haystack === '') {
+			return false;
+		}
+		return stripos($haystack, $needle) !== false;
+	}
+
+	/**
+	 * Capture the first non-empty dimension/location id encountered during order resolution.
+	 * For non-IES companies with TrackDepartments, this value flows into setDepartmentRef on
+	 * the transaction header (QBO API only accepts Department at txn level for invoice-style
+	 * transactions). Called from line-item / shipping / coupon / fee resolvers when a rule
+	 * matches OR when an existing product/shipping/coupon map has a dimension_id.
+	 */
+	public function record_txn_dimension_id($dim_id){
+		if ($this->_first_txn_dimension_id !== '') {
+			return;
+		}
+		$dim_id = (string) $dim_id;
+		if ($dim_id === '') {
+			return;
+		}
+		// IES Custom Dimension values use "def_id:val_id" format and apply per-line via
+		// apply_ies_dimensions(). Only plain Department IDs (no colon) belong on the
+		// transaction-header setDepartmentRef rollup.
+		if (strpos($dim_id, ':') !== false) {
+			return;
+		}
+		$this->_first_txn_dimension_id = $dim_id;
+	}
+
+	public function get_first_txn_dimension_id(){
+		return (string) $this->_first_txn_dimension_id;
+	}
+
+	public function apply_rules_to_line_item($haystack, $current_item_id = 0, $current_class_id = '', $current_dimension_id = ''){
+		// $current_dimension_id is one or more IES Custom Dimension combos from the product/variation
+		// map (per-line, comma-joined). Rules contribute:
+		//   - location_id → txn-header DepartmentRef via record_txn_dimension_id()
+		//   - dimension_id (multi-value) → per-line CustomExtensions, fills when current is empty
+		$out = array(
+			'itemid'       => (int) $current_item_id,
+			'class_id'     => (string) $current_class_id,
+			'dimension_id' => (string) $current_dimension_id,
+		);
+		$rules = $this->get_line_item_rules_data();
+		if (empty($rules['line_item'])) {
+			return $out;
+		}
+
+		foreach ($rules['line_item'] as $rule) {
+			if (!$this->rule_match_haystack($haystack, $rule['match_value'])) {
+				continue;
+			}
+
+			if ($out['itemid'] < 1 && (int) $rule['qbo_product_id'] > 0 && $this->rule_qbo_product_is_valid($rule['qbo_product_id'])) {
+				$out['itemid'] = (int) $rule['qbo_product_id'];
+			}
+			if ($out['class_id'] === '' && !empty($rule['class_id'])) {
+				$out['class_id'] = (string) $rule['class_id'];
+			}
+			if ($out['dimension_id'] === '' && !empty($rule['dimension_id'])) {
+				$out['dimension_id'] = (string) $rule['dimension_id'];
+			}
+			if (!empty($rule['location_id'])) {
+				$this->record_txn_dimension_id((string) $rule['location_id']);
+			}
+
+			if ($out['itemid'] > 0 && $out['class_id'] !== '' && $out['dimension_id'] !== '') {
+				break;
+			}
+		}
+
+		return $out;
+	}
+
+	public function apply_rules_to_discount($haystack, $current_item_id = 0, $current_class_id = '', $current_dimension_id = ''){
+		$out = array(
+			'itemid'       => (int) $current_item_id,
+			'class_id'     => (string) $current_class_id,
+			'dimension_id' => (string) $current_dimension_id,
+		);
+		$rules = $this->get_line_item_rules_data();
+		if (empty($rules['discount'])) {
+			return $out;
+		}
+
+		foreach ($rules['discount'] as $rule) {
+			if (!$this->rule_match_haystack($haystack, $rule['match_value'])) {
+				continue;
+			}
+
+			if ($out['itemid'] < 1 && (int) $rule['qbo_product_id'] > 0 && $this->rule_qbo_product_is_valid($rule['qbo_product_id'])) {
+				$out['itemid'] = (int) $rule['qbo_product_id'];
+			}
+			if ($out['class_id'] === '' && !empty($rule['class_id'])) {
+				$out['class_id'] = (string) $rule['class_id'];
+			}
+			if ($out['dimension_id'] === '' && !empty($rule['dimension_id'])) {
+				$out['dimension_id'] = (string) $rule['dimension_id'];
+			}
+			if (!empty($rule['location_id'])) {
+				$this->record_txn_dimension_id((string) $rule['location_id']);
+			}
+
+			if ($out['itemid'] > 0 && $out['class_id'] !== '' && $out['dimension_id'] !== '') {
+				break;
+			}
+		}
+
+		return $out;
+	}
+
+	public function apply_rules_to_shipping($haystack, $current_item_id = 0, $current_class_id = '', $current_dimension_id = ''){
+		$out = array(
+			'itemid'       => (int) $current_item_id,
+			'class_id'     => (string) $current_class_id,
+			'dimension_id' => (string) $current_dimension_id,
+		);
+		$rules = $this->get_line_item_rules_data();
+		if (empty($rules['shipping'])) {
+			return $out;
+		}
+
+		foreach ($rules['shipping'] as $rule) {
+			if (!$this->rule_match_haystack($haystack, $rule['match_value'])) {
+				continue;
+			}
+
+			if ($out['itemid'] < 1 && (int) $rule['qbo_product_id'] > 0 && $this->rule_qbo_product_is_valid($rule['qbo_product_id'])) {
+				$out['itemid'] = (int) $rule['qbo_product_id'];
+			}
+			if ($out['class_id'] === '' && !empty($rule['class_id'])) {
+				$out['class_id'] = (string) $rule['class_id'];
+			}
+			if ($out['dimension_id'] === '' && !empty($rule['dimension_id'])) {
+				$out['dimension_id'] = (string) $rule['dimension_id'];
+			}
+			if (!empty($rule['location_id'])) {
+				$this->record_txn_dimension_id((string) $rule['location_id']);
+			}
+
+			if ($out['itemid'] > 0 && $out['class_id'] !== '' && $out['dimension_id'] !== '') {
+				break;
+			}
+		}
+
+		return $out;
+	}
+
+	public function apply_rules_to_fee($haystack, $current_item_id = 0, $current_class_id = '', $current_dimension_id = ''){
+		// Rules contribute: class (per-line), location (txn header rollup), and dimension (per-line, multi-value).
+		$out = array(
+			'itemid'       => (int) $current_item_id,
+			'class_id'     => (string) $current_class_id,
+			'dimension_id' => (string) $current_dimension_id,
+		);
+		$rules = $this->get_line_item_rules_data();
+		if (empty($rules['fee'])) {
+			return $out;
+		}
+
+		foreach ($rules['fee'] as $rule) {
+			if (!$this->rule_match_haystack($haystack, $rule['match_value'])) {
+				continue;
+			}
+
+			if ($out['itemid'] < 1 && (int) $rule['qbo_product_id'] > 0 && $this->rule_qbo_product_is_valid($rule['qbo_product_id'])) {
+				$out['itemid'] = (int) $rule['qbo_product_id'];
+			}
+			if ($out['class_id'] === '' && !empty($rule['class_id'])) {
+				$out['class_id'] = (string) $rule['class_id'];
+			}
+			if ($out['dimension_id'] === '' && !empty($rule['dimension_id'])) {
+				$out['dimension_id'] = (string) $rule['dimension_id'];
+			}
+			if (!empty($rule['location_id'])) {
+				$this->record_txn_dimension_id((string) $rule['location_id']);
+			}
+
+			if ($out['itemid'] > 0 && $out['class_id'] !== '' && $out['dimension_id'] !== '') {
+				break;
+			}
+		}
+
+		return $out;
+	}
+
 	//08-02-2017
 	public function get_mapped_shipping_product($wc_shippingmethod=''){
 		global $wpdb;
@@ -9280,7 +11703,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		if($qbo_shipping_product['ItemRef'] < 1){
 			$qbo_shipping_product['ItemRef'] = (int) $this->get_option('mw_wc_qbo_sync_default_qbo_item');
 		}
-		
+
 		//29-05-2017
 		if($wc_shippingmethod=='no_method_found'){
 			return $qbo_shipping_product;
@@ -9288,23 +11711,83 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 
 		$wc_shippingmethod = $this->sanitize($wc_shippingmethod);
 		if($wc_shippingmethod!=''){
-			$map_data = $this->get_row($wpdb->prepare("SELECT `qbo_product_id` , `class_id` FROM `".$wpdb->prefix."mw_wc_qbo_sync_shipping_product_map` WHERE `wc_shippingmethod` = %s AND  `qbo_product_id` > 0 ",$wc_shippingmethod));
-			if(is_array($map_data) && !empty($map_data)){
-				$qbo_shipping_product['ItemRef'] = (int) $map_data['qbo_product_id'];
-				
-				if($this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
-					
-					/**/
-					$qbo_shipping_product['ClassRef'] = (isset($map_data['class_id']))?$map_data['class_id']:'';
-					if(empty($qbo_shipping_product['ClassRef'])){
-						$qbo_shipping_product['ClassRef'] = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_class');
+			$map_data = $this->get_row($wpdb->prepare("SELECT `qbo_product_id` , `class_id` , `dimension_ids` AS dimension_id FROM `".$wpdb->prefix."mw_wc_qbo_sync_shipping_product_map` WHERE `wc_shippingmethod` = %s AND  `qbo_product_id` > 0 ",$wc_shippingmethod));
+			$_has_map = (is_array($map_data) && !empty($map_data));
+
+			// Priority per issue #356:
+			//   1. Product/Variation map (n/a for shipping)
+			//   2. shipping_product_map (this branch)
+			//   3. Rules (apply_rules_to_shipping) — fills gaps from #2
+			//   4. Settings → Order defaults — last resort
+			// Lazy-load the rule result so we only query when the higher-priority sources leave a gap.
+			$_rule_result      = null;
+			$_get_rule_result = function() use (&$_rule_result, $wc_shippingmethod) {
+				if ($_rule_result === null) {
+					$_rule_result = $this->apply_rules_to_shipping($wc_shippingmethod, 0, '', '');
+				}
+				return $_rule_result;
+			};
+
+			$_itemid = $_has_map ? (int) $map_data['qbo_product_id'] : 0;
+			if ($_itemid < 1) {
+				$_r = $_get_rule_result();
+				if ((int) $_r['itemid'] > 0) {
+					$_itemid = (int) $_r['itemid'];
+				}
+			}
+			if ($_itemid > 0) {
+				$qbo_shipping_product['ItemRef'] = $_itemid;
+			}
+
+			// Class: shipping_map → rule → default
+			if($this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
+				$_class = $_has_map && !empty($map_data['class_id']) ? (string) $map_data['class_id'] : '';
+				if ($_class === '') {
+					$_r = $_get_rule_result();
+					if (!empty($_r['class_id'])) {
+						$_class = (string) $_r['class_id'];
 					}
-					
-					if($this->is_plg_lc_p_l()){
-						$qbo_shipping_product['ClassRef'] = '';
-					}
-				}else{
+				}
+				if ($_class === '') {
+					$_class = (string) $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_class');
+				}
+				$qbo_shipping_product['ClassRef'] = $_class;
+
+				if($this->is_plg_lc_p_l()){
 					$qbo_shipping_product['ClassRef'] = '';
+				}
+			}else{
+				$qbo_shipping_product['ClassRef'] = '';
+			}
+
+			// Dimension: shipping_map → rule → default
+			if($this->is_ies_company()){
+				$_dim_val = $_has_map && !empty($map_data['dimension_id']) ? (string) $map_data['dimension_id'] : '';
+				if ($_dim_val === '') {
+					$_r = $_get_rule_result();
+					if (!empty($_r['dimension_id'])) {
+						$_dim_val = (string) $_r['dimension_id'];
+					}
+				}
+				if ($_dim_val === '') {
+					$_dim_val = (string) $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+				}
+				if ($_dim_val !== '' && strpos($_dim_val, ':') !== false) {
+					$qbo_shipping_product['DimensionRef'] = $_dim_val;
+				} else {
+					$qbo_shipping_product['DimensionRef'] = '';
+					if ($_dim_val !== '') {
+						$this->record_txn_dimension_id($_dim_val);
+					}
+				}
+
+				if($this->is_plg_lc_p_l()){
+					$qbo_shipping_product['DimensionRef'] = '';
+				}
+			}else{
+				$qbo_shipping_product['DimensionRef'] = '';
+				if ($_has_map && !empty($map_data['dimension_id'])) {
+					$this->record_txn_dimension_id((string) $map_data['dimension_id']);
 				}
 			}
 		}
@@ -9317,43 +11800,32 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		if($wc_paymentmethod!=''){
 			$map_data = $this->get_row($wpdb->prepare("SELECT * FROM `".$wpdb->prefix."mw_wc_qbo_sync_paymentmethod_map` WHERE `wc_paymentmethod` = %s AND `currency` = %s ",$wc_paymentmethod,$wc_currency));
 			
-			#lpa
-			/*
+			# Transaction fee syncing is a paid-plan feature - not available on Launch. The mapping
+			# rows survive a downgrade, so clear the flags here (the single read every sync path
+			# goes through) rather than trusting the stored value. Refs #442
 			if(is_array($map_data) && !empty($map_data) && $this->is_plg_lc_p_l()){
-				$rpmf_arr = array(
-					'enable_transaction',
-					'txn_expense_acc_id',
-					'txn_refund',
-					'enable_refund',
-					'enable_batch',
-					'udf_account_id',
-					'vendor_id',					
-					'lump_weekend_batches',
-					'term_id',
-					'ps_order_status',
-					'individual_batch_support',
-					'deposit_cron_utc',
-					'inv_due_date_days',
-					'order_sync_as',
-					'deposit_date_field',
-					'deposit_cron_sch',
-				);
-				
-				$rpmf_arr = array();
-				
-				if(is_array($rpmf_arr) && !empty($rpmf_arr)){
-					foreach($rpmf_arr as $rfv){
-						if(isset($map_data[$rfv])){unset($map_data[$rfv]);}
-					}
-				}				
+				$map_data['enable_transaction'] = 0;
+				$map_data['txn_refund'] = 0;
 			}
-			*/
 			
 			return $map_data;
 		}
 		return array();
 	}
-	
+
+	# Resolve the payment method mapping, falling back to the "Other" row when the order's
+	# payment method is empty or has no mapping of its own. Fully opt-in: returns empty when
+	# the "Other" row is not configured, so behavior is unchanged unless the user maps it. Refs Xero#78
+	public function get_pm_map_data_with_other_fallback($wc_paymentmethod='',$wc_currency=''){
+		if(!empty($wc_paymentmethod)){
+			$map_data = $this->get_mapped_payment_method_data($wc_paymentmethod,$wc_currency);
+			if(!empty($map_data)){
+				return $map_data;
+			}
+		}
+		return $this->get_mapped_payment_method_data('other',$wc_currency);
+	}
+
 	//10-02-2017
 	public function get_mapped_coupon_product($wc_couponcode=''){
 		global $wpdb;
@@ -9371,25 +11843,82 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				$description = $promo_data['post_excerpt'];
 			}
 
-			$map_data = $this->get_row($wpdb->prepare("SELECT `qbo_product_id` , `class_id` FROM `".$wpdb->prefix."mw_wc_qbo_sync_promo_code_product_map` WHERE `promo_id` = %s AND  `qbo_product_id` > 0 ",$promo_id));
-			if(is_array($map_data) && !empty($map_data)){
-				$qbo_coupon_product['ItemRef'] = (int) $map_data['qbo_product_id'];
-				
-				if($this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
-					
-					/**/
-					$qbo_coupon_product['ClassRef'] = (isset($map_data['class_id']))?$map_data['class_id']:'';
-					if(empty($qbo_coupon_product['ClassRef'])){
-						$qbo_coupon_product['ClassRef'] = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_class');
+			$map_data = $this->get_row($wpdb->prepare("SELECT `qbo_product_id` , `class_id` , `dimension_ids` AS dimension_id FROM `".$wpdb->prefix."mw_wc_qbo_sync_promo_code_product_map` WHERE `promo_id` = %s AND  `qbo_product_id` > 0 ",$promo_id));
+			$_has_map = (is_array($map_data) && !empty($map_data));
+
+			// Priority per issue #356:
+			//   2. promo_code_product_map (this branch)
+			//   3. Rules (apply_rules_to_discount) — fills gaps from #2
+			//   4. Settings → Order defaults — last resort
+			$_rule_result      = null;
+			$_get_rule_result = function() use (&$_rule_result, $wc_couponcode) {
+				if ($_rule_result === null) {
+					$_rule_result = $this->apply_rules_to_discount($wc_couponcode, 0, '', '');
+				}
+				return $_rule_result;
+			};
+
+			$_itemid = $_has_map ? (int) $map_data['qbo_product_id'] : 0;
+			if ($_itemid < 1) {
+				$_r = $_get_rule_result();
+				if ((int) $_r['itemid'] > 0) {
+					$_itemid = (int) $_r['itemid'];
+				}
+			}
+			if ($_itemid > 0) {
+				$qbo_coupon_product['ItemRef'] = $_itemid;
+			}
+
+			// Class: coupon_map → rule → default
+			if($this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
+				$_class = $_has_map && !empty($map_data['class_id']) ? (string) $map_data['class_id'] : '';
+				if ($_class === '') {
+					$_r = $_get_rule_result();
+					if (!empty($_r['class_id'])) {
+						$_class = (string) $_r['class_id'];
 					}
-					
-					if($this->is_plg_lc_p_l()){
-						$qbo_coupon_product['ClassRef'] = '';
-					}
-				}else{
+				}
+				if ($_class === '') {
+					$_class = (string) $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_class');
+				}
+				$qbo_coupon_product['ClassRef'] = $_class;
+
+				if($this->is_plg_lc_p_l()){
 					$qbo_coupon_product['ClassRef'] = '';
-				}											
-				
+				}
+			}else{
+				$qbo_coupon_product['ClassRef'] = '';
+			}
+
+			// Dimension: coupon_map → rule → default
+			if($this->is_ies_company()){
+				$_dim_val = $_has_map && !empty($map_data['dimension_id']) ? (string) $map_data['dimension_id'] : '';
+				if ($_dim_val === '') {
+					$_r = $_get_rule_result();
+					if (!empty($_r['dimension_id'])) {
+						$_dim_val = (string) $_r['dimension_id'];
+					}
+				}
+				if ($_dim_val === '') {
+					$_dim_val = (string) $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+				}
+				if ($_dim_val !== '' && strpos($_dim_val, ':') !== false) {
+					$qbo_coupon_product['DimensionRef'] = $_dim_val;
+				} else {
+					$qbo_coupon_product['DimensionRef'] = '';
+					if ($_dim_val !== '') {
+						$this->record_txn_dimension_id($_dim_val);
+					}
+				}
+
+				if($this->is_plg_lc_p_l()){
+					$qbo_coupon_product['DimensionRef'] = '';
+				}
+			}else{
+				$qbo_coupon_product['DimensionRef'] = '';
+				if ($_has_map && !empty($map_data['dimension_id'])) {
+					$this->record_txn_dimension_id((string) $map_data['dimension_id']);
+				}
 			}
 		}
 		$qbo_coupon_product['Description'] = 'Coupon: '.$wc_couponcode;
@@ -9397,6 +11926,21 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		return $qbo_coupon_product;
 	}
 	
+	public function has_specific_coupon_mapping($wc_couponcode=''){
+		if(empty($wc_couponcode)){
+			return false;
+		}
+		global $wpdb;
+		$wc_couponcode = $this->sanitize($wc_couponcode);
+		$promo_data = $this->get_row($wpdb->prepare("SELECT `ID` FROM `".$wpdb->posts."` WHERE `post_type` = 'shop_coupon' AND `post_title` = %s",$wc_couponcode));
+		if(!is_array($promo_data) || empty($promo_data)){
+			return false;
+		}
+		$promo_id = (int) $promo_data['ID'];
+		$map_data = $this->get_row($wpdb->prepare("SELECT `qbo_product_id` FROM `".$wpdb->prefix."mw_wc_qbo_sync_promo_code_product_map` WHERE `promo_id` = %s AND `qbo_product_id` > 0",$promo_id));
+		return (is_array($map_data) && !empty($map_data));
+	}
+
 	/**/
 	public function get_woo_ord_number_from_order($order_id,$invoice_data=array()){
 		$o_num = '';
@@ -9410,16 +11954,22 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				return '';
 			}
 			
-			if($this->option_checked('mw_wc_qbo_sync_compt_p_wsnop')){
+			# Enabled via the new Settings > Order toggle OR the legacy Compatibility toggle (backward compatible, no migration).
+			if($this->is_wc_custom_order_number_enabled()){
 				//woocommerce-sequential-order-numbers
-				if($this->is_plugin_active('woocommerce-sequential-order-numbers-pro','',true)){					
+				if($this->is_plugin_active('woocommerce-sequential-order-numbers-pro','',true)){
 					$onk_f = '_order_number_formatted';
-				}				
-				
+				}
+
 				if($this->is_only_plugin_active('woocommerce-sequential-order-numbers')){
 					$onk_f = '_order_number';
-				}				
-				
+				}
+
+				//Sequential Order Number for WooCommerce by WebToffee
+				if(empty($onk_f) && ($this->is_plugin_active('wt-woocommerce-sequential-order-numbers') || $this->is_plugin_active('wt-advanced-order-number'))){
+					$onk_f = '_order_number';
+				}
+
 				$ak = '';
 				if($this->is_plugin_active('custom-order-numbers-for-woocommerce')){					
 					$onk_f = '_alg_wc_custom_order_number';
@@ -9469,6 +12019,9 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 	public function get_wc_order_details_from_order($order_id,$order){
 		global $wpdb;
 		$order_id = (int) $order_id;
+		// Reset per-call failure tracking.
+		$this->line_item_failures = array();
+		$this->_first_txn_dimension_id = '';
 		if($order_id && is_object($order) && !empty($order)){
 			//$this->_p($order);
 			$order_meta = $this->get_all_order_meta_hpos($order_id);
@@ -9741,7 +12294,8 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				}
 			}			
 			
-			$invoice_data['qbo_inv_items'] = $qbo_inv_items;
+			$invoice_data['qbo_inv_items']      = $qbo_inv_items;
+			$invoice_data['failed_items']       = $this->line_item_failures;
 
 			$invoice_data['dc_gt_fees'] = $dc_gt_fees;
 			
@@ -10020,8 +12574,9 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		$is_ph_wst_pro = $this->is_plugin_active('ph-woocommerce-shipment-tracking','woocommerce-shipment-tracking');
 		$wsti_data = array();
 		if($wf_wc_shipment_source!='' && $wf_wc_shipment_result!=''){
-			$wf_wc_shipment_source = @unserialize($wf_wc_shipment_source);
-			$wf_wc_shipment_result = @unserialize($wf_wc_shipment_result);
+			// Under HPOS order meta arrives already unserialized; unserialize( array ) is a TypeError.
+			$wf_wc_shipment_source = maybe_unserialize( $wf_wc_shipment_source );
+			$wf_wc_shipment_result = maybe_unserialize( $wf_wc_shipment_result );
 			
 			if(is_array($wf_wc_shipment_source) && !empty($wf_wc_shipment_source)){
 				$tracking_number = $wf_wc_shipment_source['shipment_id_cs'];
@@ -10749,40 +13304,31 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 	}
 	
 	public function get_per_line_tax_code_from_shipping_line($qbo_tax_code,$qbo_item){
-		$rate_id = 0;
+		$rate_arr = array();
 		if(is_array($qbo_item) && !empty($qbo_item) && isset($qbo_item['taxes']) && !empty($qbo_item['taxes'])){
 			$taxes = @unserialize($qbo_item['taxes']);
 			if(is_array($taxes) && !empty($taxes)){
-				/*
 				if(isset($taxes['total']) && is_array($taxes['total']) && !empty($taxes['total'])){
 					foreach($taxes['total'] as $k => $v){
-						$rate_id = (int) $k;
-						break;
+						if(is_string($v) && strlen($v) > 0){
+							$rate_arr[] = (int) $k;
+						}
 					}
 				}
-				*/
-				
-				if(isset($taxes['total']) && is_array($taxes['total']) && !empty($taxes['total'])){
-					foreach($taxes['total'] as $k => $v){
-						if(strlen($v) > 0){
-							$rate_id = (int) $k;
-							break;
-						}							
-					}
-				}				
 			}
-			
 		}
-		
-		if($rate_id > 0){
-			$qtc = $this->get_qbo_mapped_tax_code($rate_id,0);
+
+		if(!empty($rate_arr)){
+			$rate_id   = $rate_arr[0];
+			$rate_id_2 = count($rate_arr) > 1 ? $rate_arr[1] : 0;
+			$qtc = $this->get_qbo_mapped_tax_code($rate_id, $rate_id_2);
 			if(!empty($qtc)){
 				$qbo_tax_code = $qtc;
 			}
 		}
-		
+
 		//$this->_p($qbo_tax_code,true);
-		return $qbo_tax_code;		
+		return $qbo_tax_code;
 	}
 	
 	protected function check_wc_is_diff_tax_per_line($tax_details){
@@ -10817,6 +13363,87 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			}
 		}
 		return $qbo_tax_code;
+	}
+
+	/**
+	 * Works around a QuickBooks Online tax-engine change that went live on 2026-11-13:
+	 * on a non-US company, a sales document that puts shipping in the QuickBooks
+	 * Shipping field (the SHIPPING_ITEM_ID line) is refused with Error 6000 "QuickBooks
+	 * encountered an error while calculating tax" unless it also carries a discount
+	 * line. A $0.00 discount line is enough: QuickBooks accepts the document with the
+	 * same totals and tax, and drops the zero line instead of storing it. Reproduced on
+	 * Intuit's CA and UK sandbox companies for Invoice, Sales Receipt, Estimate and
+	 * Refund Receipt, with and without "apply tax after discount".
+	 *
+	 * Intuit is rolling the change out gradually, so this is applied to every non-US
+	 * document with a Shipping-field line and no discount line of its own; on a company
+	 * without the change the $0.00 line is equally harmless. US companies are left alone.
+	 * Turn it off with the mw_wc_qbo_sync_shipping_field_zero_discount filter.
+	 *
+	 * Call it last, right before the document is sent, so no tax or total calculation
+	 * reads the added line.
+	 *
+	 * @param QuickBooks_IPP_Object $document            Invoice, SalesReceipt, Estimate or RefundReceipt.
+	 * @param string                $qbo_company_country QuickBooks company country code.
+	 * @return bool True when a $0.00 discount line was added.
+	 */
+	public function add_zero_discount_for_shipping_field( $document, $qbo_company_country ) {
+		if ( ! $document instanceof QuickBooks_IPP_Object ) {
+			return false;
+		}
+
+		$qbo_company_country = strtoupper( trim( (string) $qbo_company_country ) );
+		if ( '' === $qbo_company_country || 'US' === $qbo_company_country ) {
+			return false;
+		}
+
+		if ( ! apply_filters( 'mw_wc_qbo_sync_shipping_field_zero_discount', true, $document ) ) {
+			return false;
+		}
+
+		// Read the lines straight from storage: the update functions unset lines by
+		// index before re-adding them, so getLine(0..countLine()-1) can miss some.
+		$read_lines = Closure::bind(
+			function () {
+				return isset( $this->_data['Line'] ) ? $this->_data['Line'] : array();
+			},
+			$document,
+			'QuickBooks_IPP_Object'
+		);
+		$lines      = $read_lines();
+		$lines      = is_array( $lines ) ? $lines : array( $lines );
+
+		$has_shipping_field = false;
+		foreach ( $lines as $line ) {
+			if ( ! $line instanceof QuickBooks_IPP_Object ) {
+				continue;
+			}
+
+			if ( 'DiscountLineDetail' === (string) $line->getDetailType() ) {
+				return false;
+			}
+
+			$detail = $line->getSalesItemLineDetail();
+			if ( $detail instanceof QuickBooks_IPP_Object && 'SHIPPING_ITEM_ID' === (string) $detail->getItemRef() ) {
+				$has_shipping_field = true;
+			}
+		}
+
+		if ( ! $has_shipping_field ) {
+			return false;
+		}
+
+		$line = new QuickBooks_IPP_Object_Line();
+		$line->setDetailType( 'DiscountLineDetail' );
+		$line->setAmount( 0 );
+
+		$discount_line_detail = new QuickBooks_IPP_Object_DiscountLineDetail();
+		$discount_line_detail->setPercentBased( 'false' );
+		$line->addDiscountLineDetail( $discount_line_detail );
+
+		$document->addLine( $line );
+
+		return true;
 	}
 
 	public function get_tax_type($prices_include_tax='no'){
@@ -10905,9 +13532,13 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			
 			$Context = $this->Context;
 			$realm = $this->realm;
-			
+
+			$_rfnd_is_qb_next_num = $this->option_checked('mw_wc_qbo_sync_use_qb_next_ord_num_iowon') && !$this->get_qbo_company_setting('is_custom_txn_num_allowed');
+			$_rfnd_order_prefix   = ! $_rfnd_is_qb_next_num ? trim( $this->get_option('mw_wc_qbo_sync_order_doc_num_prefix') ) : '';
+			$_rfnd_doc_number     = ( ! empty( $_rfnd_order_prefix ) ? $_rfnd_order_prefix : '' ) . $ord_id_num . '-' . $wc_rfnd_id;
+
 			$RefundReceiptService = new QuickBooks_IPP_Service_RefundReceipt();
-			$refund_obj = $RefundReceiptService->query($Context, $realm, "SELECT Id FROM RefundReceipt WHERE DocNumber = '{$ord_id_num}-{$wc_rfnd_id}' ");
+			$refund_obj = $RefundReceiptService->query($Context, $realm, "SELECT Id FROM RefundReceipt WHERE DocNumber = '{$_rfnd_doc_number}' ");
 			if($refund_obj && !empty($refund_obj)){
 				return true;
 			}
@@ -10916,6 +13547,11 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 	}
 	
 	public function if_sync_refund($refund_data){
+		# Refund syncing is a paid-plan feature - not available on Launch
+		if($this->is_plg_lc_p_l()){
+			return false;
+		}
+
 		$a_chk_w_qbc = true;
 		if($this->is_connected() || $a_chk_w_qbc){
 			$manual = $this->get_array_isset($refund_data,'manual',false);
@@ -10926,7 +13562,8 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			//$this->add_txt_to_log_file(print_r($refund_data,true));
 			$_payment_method = $this->get_array_isset($refund_data,'_payment_method','',true);
 			$_order_currency = $this->get_array_isset($refund_data,'_order_currency','',true);
-			$pm_map_data = $this->get_mapped_payment_method_data($_payment_method,$_order_currency);
+			# Empty/unmapped payment methods fall back to the "Other" mapping. Refs Xero#78
+			$pm_map_data = $this->get_pm_map_data_with_other_fallback($_payment_method,$_order_currency);
 			//$this->add_txt_to_log_file(print_r($pm_map_data,true));
 			$enable_refund = (int) $this->get_array_isset($pm_map_data,'enable_refund',0);
 			if($enable_refund){
@@ -10968,33 +13605,34 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 			$last_q_int_dt = date('Y-m-d H:i:s', strtotime("-{$qc_it_m} minutes", strtotime($wp_date_time_c)));
 			if(!empty($last_q_int_dt)){
 				if ($this->is_hpos_enabled()) {
-					// HPOS-compatible implementation
-					$orders = wc_get_orders(array(
-						'status' => array('any'),
-						'exclude_status' => array('auto-draft', 'trash', 'draft'),
-						'type' => 'shop_order', // Fix: Only get regular orders, exclude refunds
-						'date_modified' => $last_q_int_dt . '...' . $wp_date_time_c,
-						'orderby' => 'date_modified',
-						'order' => 'ASC',
-						'limit' => -1,
-						'return' => 'objects'
-					));
+					// HPOS-compatible implementation using direct SQL queries
+					global $wpdb;
+					$date_whr = " AND o.`date_updated_gmt` >= '{$last_q_int_dt}' AND o.`date_updated_gmt` <= '{$wp_date_time_c}' ";
 					
-					if(!empty($orders)){
-						foreach($orders as $order){
-							// Safety check: Skip if not a regular order (exclude refunds, subscriptions, etc.)
-							if (!($order instanceof WC_Order) || $order->get_type() !== 'shop_order') {
-								continue;
-							}
-							
-							$order_id = $order->get_id();
+					$sql = "
+					SELECT DISTINCT(o.id), o.status, o.date_updated_gmt, o.transaction_id
+					FROM
+					{$wpdb->prefix}wc_orders as o
+					WHERE
+					o.type = 'shop_order'
+					AND o.status NOT IN('auto-draft','trash','draft')
+					{$date_whr}
+					";
+					
+					$orderby = 'o.date_updated_gmt ASC';
+					$sql .= ' ORDER BY  '.$orderby;
+					
+					$q_data =  $this->get_data($sql);
+					
+					if(is_array($q_data) && !empty($q_data)){
+						foreach($q_data as $ord){
+							$order_id = (int) $ord['id'];
 							$payment_id = 0;
-							
-							// Get transaction ID using HPOS-compatible method
-							$transaction_id = $order->get_transaction_id();
+							$transaction_id = $ord['transaction_id'];
 							if(!empty($transaction_id)) {
-								// For payment_id, we'll use a simplified approach since meta_id isn't directly accessible in HPOS
-								$payment_id = $order_id; // Fallback to order_id for compatibility
+								// For HPOS, since _transaction_id is stored directly in wc_orders table, 
+								// not in meta table, use order_id as payment_id for compatibility
+								$payment_id = $order_id;
 							}
 							
 							$ra[] = array(
@@ -11049,6 +13687,31 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		return $ra;
 	}
 	
+	/**
+	 * Deposit-query gateway condition (Refs #269). Modern WooCommerce Stripe
+	 * (new checkout experience) registers each payment method as its own gateway
+	 * id (stripe_bancontact, stripe_ideal, ...) and orders store that id in
+	 * payment_method, so an exact match on the mapped 'stripe' row skips them.
+	 * For 'stripe', also match the sub-gateways - except any sub-gateway with
+	 * its own batch-enabled mapping row (handled by its own deposit iteration).
+	 */
+	public function get_deposit_gateway_match_whr($gateway, $column){
+		$gateway = esc_sql($gateway);
+		if($gateway != 'stripe'){
+			return " AND {$column} = '{$gateway}' ";
+		}
+		global $wpdb;
+		$not_in = '';
+		$table = $wpdb->prefix.'mw_wc_qbo_sync_paymentmethod_map';
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- only the trusted $wpdb->prefix-derived table name is interpolated; this query has no value placeholders
+		$mapped_subs = $wpdb->get_col("SELECT DISTINCT `wc_paymentmethod` FROM `{$table}` WHERE `enable_payment` = 1 AND `qbo_account_id` > 0 AND `enable_batch` = 1 AND `wc_paymentmethod` LIKE 'stripe\_%'");
+		if(is_array($mapped_subs) && !empty($mapped_subs)){
+			$mapped_subs = array_map('esc_sql', $mapped_subs);
+			$not_in = " AND {$column} NOT IN ('".implode("','", $mapped_subs)."')";
+		}
+		return " AND ({$column} = 'stripe' OR ({$column} LIKE 'stripe\_%'{$not_in})) ";
+	}
+
 	//11-05-2017
 	public function get_wc_deposit_payment_list($date_whr,$gateway,$currency,$single_pmnt_id=0,$deposit_date_field='post_date'){
 		// Check if HPOS is enabled and use appropriate method
@@ -11098,10 +13761,10 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		ON ( pm10.post_id = p.ID AND pm10.meta_key =  '_payment_method' )
 
 		LEFT JOIN ".$wpdb->postmeta." pm12
-		ON ( pm12.post_id = p.ID AND pm10.meta_value = 'stripe' AND (pm12.meta_key =  'Stripe Fee' OR pm12.meta_key =  '_stripe_fee') )
-		
+		ON ( pm12.post_id = p.ID AND (pm12.meta_key =  'Stripe Fee' OR pm12.meta_key =  '_stripe_fee') )
+
 		LEFT JOIN ".$wpdb->postmeta." pm13
-		ON ( pm13.post_id = p.ID AND pm10.meta_value = 'paypal' AND pm13.meta_key =  'PayPal Transaction Fee' )
+		ON ( pm13.post_id = p.ID AND pm13.meta_key =  'PayPal Transaction Fee' )
 		
 		LEFT JOIN ".$wpdb->postmeta." pm11
 		ON ( pm11.post_id = p.ID AND pm11.meta_key =  '_order_number_formatted' )
@@ -11116,7 +13779,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		AND pm8.meta_id > 0
 		
 		AND pm10.meta_value!=''
-		AND pm10.meta_value = '{$gateway}'
+		{$this->get_deposit_gateway_match_whr($gateway, 'pm10.meta_value')}
 		AND pm6.meta_value!=''
 		AND pm6.meta_value = '{$currency}'
 		{$date_whr}
@@ -11182,10 +13845,10 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		ON ( pm10.post_id = p.ID AND pm10.meta_key =  '_payment_method' )
 		
 		LEFT JOIN ".$wpdb->postmeta." pm12
-		ON ( pm12.post_id = p.ID AND pm10.meta_value = 'stripe' AND (pm12.meta_key =  'Stripe Fee' OR pm12.meta_key =  '_stripe_fee') )
-		
+		ON ( pm12.post_id = p.ID AND (pm12.meta_key =  'Stripe Fee' OR pm12.meta_key =  '_stripe_fee') )
+
 		LEFT JOIN ".$wpdb->postmeta." pm13
-		ON ( pm13.post_id = p.ID AND pm10.meta_value = 'paypal' AND pm13.meta_key =  'PayPal Transaction Fee' )
+		ON ( pm13.post_id = p.ID AND pm13.meta_key =  'PayPal Transaction Fee' )
 
 		LEFT JOIN ".$wpdb->postmeta." pm11
 		ON ( pm11.post_id = p.ID AND pm11.meta_key =  '_order_number_formatted' )
@@ -11200,7 +13863,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		AND pm8.meta_id > 0
 		
 		AND pm10.meta_value!=''
-		AND pm10.meta_value = '{$gateway}'
+		{$this->get_deposit_gateway_match_whr($gateway, 'pm10.meta_value')}
 		AND pm6.meta_value!=''
 		AND pm6.meta_value = '{$currency}'
 		{$date_whr}
@@ -11252,10 +13915,10 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		ON ( od.order_id = o.id )
 
 		LEFT JOIN ".$wpdb->prefix."wc_orders_meta om_stripe_fee
-		ON ( om_stripe_fee.order_id = o.id AND o.payment_method = 'stripe' AND (om_stripe_fee.meta_key = 'Stripe Fee' OR om_stripe_fee.meta_key = '_stripe_fee') )
-		
+		ON ( om_stripe_fee.order_id = o.id AND (om_stripe_fee.meta_key = 'Stripe Fee' OR om_stripe_fee.meta_key = '_stripe_fee') )
+
 		LEFT JOIN ".$wpdb->prefix."wc_orders_meta om_paypal_fee
-		ON ( om_paypal_fee.order_id = o.id AND o.payment_method = 'paypal' AND om_paypal_fee.meta_key = 'PayPal Transaction Fee' )
+		ON ( om_paypal_fee.order_id = o.id AND om_paypal_fee.meta_key = 'PayPal Transaction Fee' )
 
 		LEFT JOIN ".$wpdb->prefix."wc_orders_meta om_number
 		ON ( om_number.order_id = o.id AND om_number.meta_key = '_order_number_formatted' )
@@ -11271,7 +13934,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		AND o.transaction_id != ''
 		
 		AND o.payment_method != ''
-		AND o.payment_method = '{$gateway}'
+		{$this->get_deposit_gateway_match_whr($gateway, 'o.payment_method')}
 		AND o.currency != ''
 		AND o.currency = '{$currency}'
 		{$date_whr}
@@ -11316,10 +13979,10 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 
 
 		LEFT JOIN ".$wpdb->prefix."wc_orders_meta om_stripe_fee
-		ON ( om_stripe_fee.order_id = o.id AND o.payment_method = 'stripe' AND (om_stripe_fee.meta_key = 'Stripe Fee' OR om_stripe_fee.meta_key = '_stripe_fee') )
-		
+		ON ( om_stripe_fee.order_id = o.id AND (om_stripe_fee.meta_key = 'Stripe Fee' OR om_stripe_fee.meta_key = '_stripe_fee') )
+
 		LEFT JOIN ".$wpdb->prefix."wc_orders_meta om_paypal_fee
-		ON ( om_paypal_fee.order_id = o.id AND o.payment_method = 'paypal' AND om_paypal_fee.meta_key = 'PayPal Transaction Fee' )
+		ON ( om_paypal_fee.order_id = o.id AND om_paypal_fee.meta_key = 'PayPal Transaction Fee' )
 		
 		LEFT JOIN ".$wpdb->prefix."wc_orders_meta om_number
 		ON ( om_number.order_id = o.id AND om_number.meta_key = '_order_number_formatted' )
@@ -11335,7 +13998,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		AND o.transaction_id != ''
 		
 		AND o.payment_method != ''
-		AND o.payment_method = '{$gateway}'
+		{$this->get_deposit_gateway_match_whr($gateway, 'o.payment_method')}
 		AND o.currency != ''
 		AND o.currency = '{$currency}'
 		{$date_whr}
@@ -11394,7 +14057,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		{$single_whr}
 		AND p.post_status = '{$order_status}'
 		AND pm10.meta_value!=''
-		AND pm10.meta_value = '{$gateway}'
+		{$this->get_deposit_gateway_match_whr($gateway, 'pm10.meta_value')}
 		AND pm6.meta_value!=''
 		AND pm6.meta_value = '{$currency}'
 		{$date_whr}
@@ -11443,7 +14106,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		{$single_whr}
 		AND o.status = '{$order_status}'
 		AND o.payment_method != ''
-		AND o.payment_method = '{$gateway}'
+		{$this->get_deposit_gateway_match_whr($gateway, 'o.payment_method')}
 		AND o.currency != ''
 		AND o.currency = '{$currency}'
 		{$date_whr}
@@ -11589,7 +14252,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 					//
 					$deposit_cron_utc = $pmd['deposit_cron_utc'];
 					$wp_timezone = $this->get_sys_timezone();
-					
+
 					//
 					$cdi_hr = 24;
 					$cdi_d = 1;
@@ -11597,8 +14260,8 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 						$utc_now = new DateTime();
 						$utc_now->setTimezone(new DateTimeZone('UTC'));
 						$utc_date = $utc_now->format('Y-m-d');
-						$utc_date_time = $utc_date.' '.$deposit_cron_utc.':00';						
-						
+						$utc_date_time = $utc_date.' '.$deposit_cron_utc.':00';
+
 						$wp_date_time_c = $this->converToTz($utc_date_time,$wp_timezone,'UTC');
 						//
 						if(!$is_d_daily){
@@ -11607,27 +14270,31 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 							if($deposit_cron_sch != $dn_c){
 								continue;
 							}
-							
+
 							$cdi_hr = 168;
 						}
-						
-						$last_24_hour_dt = date('Y-m-d H:i:s', strtotime('-'.$cdi_hr.' hours', strtotime($wp_date_time_c)));
-						if(!empty($last_24_hour_dt)){							
-							$date_whr = " AND `{date}` >= '{$last_24_hour_dt}' AND `{date}` <= '{$wp_date_time_c}' ";
+
+						// HPOS date columns (date_created_gmt, date_paid_gmt, etc.) store UTC,
+						// so the query boundaries must also be UTC. Legacy post_date is stored
+						// in the WordPress local timezone, so use the converted local time there.
+						$dt_for_query = $this->is_hpos_enabled() ? $utc_date_time : $wp_date_time_c;
+						$last_24_hour_dt = date('Y-m-d H:i:s', strtotime('-'.$cdi_hr.' hours', strtotime($dt_for_query)));
+						if(!empty($last_24_hour_dt)){
+							$date_whr = " AND `{date}` >= '{$last_24_hour_dt}' AND `{date}` <= '{$dt_for_query}' ";
 							$is_dps_dt_applied = true;
-						}						
+						}
 					}
-					
+
 					if(!$is_dps_dt_applied){
 						$date_whr = " AND `{date}` >= now() - INTERVAL {$cdi_d} DAY ";
-					}					
-					
+					}
+
 					$lump_weekend_batches = (int) $pmd['lump_weekend_batches'];
 					//
 					if(!$is_d_daily){
 						$lump_weekend_batches = false;
 					}
-					
+
 					if($lump_weekend_batches){
 						if($day_name=='saturday'){
 							continue;
@@ -11639,14 +14306,14 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 							*/
 							continue;
 						}
-						
+
 						if($day_name=='monday'){
 							if(!$is_dps_dt_applied){
 								$date_whr = " AND `{date}` >= now() - INTERVAL 3 DAY ";
 							}else{
-								$last_72_hour_dt = date('Y-m-d H:i:s', strtotime('-72 hours', strtotime($wp_date_time_c)));
-								$date_whr = " AND `{date}` >= '{$last_72_hour_dt}' AND `{date}` <= '{$wp_date_time_c}' ";
-							}							
+								$last_72_hour_dt = date('Y-m-d H:i:s', strtotime('-72 hours', strtotime($dt_for_query)));
+								$date_whr = " AND `{date}` >= '{$last_72_hour_dt}' AND `{date}` <= '{$dt_for_query}' ";
+							}
 						}
 					}
 
@@ -11995,7 +14662,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 					//
 					$deposit_cron_utc = $pmd['deposit_cron_utc'];
 					$wp_timezone = $this->get_sys_timezone();
-					
+
 					//
 					$cdi_hr = 24;
 					$cdi_d = 1;
@@ -12003,8 +14670,8 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 						$utc_now = new DateTime();
 						$utc_now->setTimezone(new DateTimeZone('UTC'));
 						$utc_date = $utc_now->format('Y-m-d');
-						$utc_date_time = $utc_date.' '.$deposit_cron_utc.':00';						
-						
+						$utc_date_time = $utc_date.' '.$deposit_cron_utc.':00';
+
 						$wp_date_time_c = $this->converToTz($utc_date_time,$wp_timezone,'UTC');
 						//
 						if(!$is_d_daily){
@@ -12013,27 +14680,31 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 							if($deposit_cron_sch != $dn_c){
 								continue;
 							}
-							
+
 							$cdi_hr = 168;
 						}
-						
-						$last_24_hour_dt = date('Y-m-d H:i:s', strtotime('-'.$cdi_hr.' hours', strtotime($wp_date_time_c)));
-						if(!empty($last_24_hour_dt)){							
-							$date_whr = " AND `{date}` >= '{$last_24_hour_dt}' AND `{date}` <= '{$wp_date_time_c}' ";
+
+						// HPOS date columns (date_created_gmt, date_paid_gmt, etc.) store UTC,
+						// so the query boundaries must also be UTC. Legacy post_date is stored
+						// in the WordPress local timezone, so use the converted local time there.
+						$dt_for_query = $this->is_hpos_enabled() ? $utc_date_time : $wp_date_time_c;
+						$last_24_hour_dt = date('Y-m-d H:i:s', strtotime('-'.$cdi_hr.' hours', strtotime($dt_for_query)));
+						if(!empty($last_24_hour_dt)){
+							$date_whr = " AND `{date}` >= '{$last_24_hour_dt}' AND `{date}` <= '{$dt_for_query}' ";
 							$is_dps_dt_applied = true;
-						}						
+						}
 					}
-					
+
 					if(!$is_dps_dt_applied){
 						$date_whr = " AND `{date}` >= now() - INTERVAL {$cdi_d} DAY ";
-					}					
-					
+					}
+
 					$lump_weekend_batches = (int) $pmd['lump_weekend_batches'];
 					//
 					if(!$is_d_daily){
 						$lump_weekend_batches = false;
 					}
-					
+
 					if($lump_weekend_batches){
 						if($day_name=='saturday'){
 							continue;
@@ -12045,15 +14716,15 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 							*/
 							continue;
 						}
-						
+
 						if($day_name=='monday'){
 							if(!$is_dps_dt_applied){
 								$date_whr = " AND `{date}` >= now() - INTERVAL 3 DAY ";
 							}else{
-								$last_72_hour_dt = date('Y-m-d H:i:s', strtotime('-72 hours', strtotime($wp_date_time_c)));
-								$date_whr = " AND `{date}` >= '{$last_72_hour_dt}' AND `{date}` <= '{$wp_date_time_c}' ";
+								$last_72_hour_dt = date('Y-m-d H:i:s', strtotime('-72 hours', strtotime($dt_for_query)));
+								$date_whr = " AND `{date}` >= '{$last_72_hour_dt}' AND `{date}` <= '{$dt_for_query}' ";
 							}
-							
+
 						}
 					}
 					
@@ -12727,11 +15398,9 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		if(is_array($payment_data) && !empty($payment_data) && is_array($pm_map_data) && !empty($pm_map_data) && is_array($je_ed) && !empty($je_ed)){
 			$is_txn_fee_sync = false;
 
-			if($payment_data['payment_method']=='stripe' && (float) $payment_data['stripe_txn_fee']>0){
-				$is_txn_fee_sync = true;
-			}
-			
-			if($payment_data['payment_method']=='paypal' && (float) $payment_data['paypal_txn_fee']>0){
+			// Check either fee column - not gated by payment method so any gateway's fee is picked up
+			$_txn_fee_amount = (float) ($payment_data['stripe_txn_fee'] ?? 0) ?: (float) ($payment_data['paypal_txn_fee'] ?? 0);
+			if($_txn_fee_amount > 0){
 				$is_txn_fee_sync = true;
 			}
 			
@@ -12761,12 +15430,8 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 
 				$return['payment_method'] = $payment_data['payment_method'];
 				
-				$payment_method = $payment_data['payment_method'];
-				if(isset($payment_data[$payment_method.'_txn_fee'])){
-					$return['txn_fee_amount'] = (float) $payment_data[$payment_method.'_txn_fee'];
-				}
+				$return['txn_fee_amount'] = $_txn_fee_amount;
 				
-				//$return['txn_fee_amount'] = (float) $payment_data['stripe_txn_fee'];
 
 				$return['qbo_account_id'] = $pm_map_data['qbo_account_id'];
 				$return['txn_expense_acc_id'] = $pm_map_data['txn_expense_acc_id'];
@@ -12854,7 +15519,8 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		$_payment_method = $this->get_array_isset($invoice_data,'_payment_method','',true);
 		$order_status = $this->get_array_isset($invoice_data,'order_status','',true);
 
-		$payment_method_map_data  = $this->get_mapped_payment_method_data($_payment_method,$_order_currency);
+		# Empty/unmapped payment methods fall back to the "Other" mapping. Refs Xero#78
+		$payment_method_map_data  = $this->get_pm_map_data_with_other_fallback($_payment_method,$_order_currency);
 		$ps_order_status = $this->get_array_isset($payment_method_map_data,'ps_order_status','',true);
 		if($order_status!='' && $order_status==$ps_order_status){
 			return true;
@@ -12963,33 +15629,6 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 	}
 
 	//07-03-2017
-	public function loggly_api_add_log($log_data){
-		if(!empty($log_data)){
-			if(is_array($log_data) && !empty($log_data)){
-				$log_data = json_encode($log_data);
-			}
-			/*
-			$requestHeader = array(
-				"content-type:text/plain"
-			);
-			*/
-			
-			$requestHeader = array(
-				'content-type' => 'text/plain',
-			);
-			
-			$api_key = get_option('mw_wc_qbo_sync_loggly_api_key', '');
-			$api_url = "http://logs-01.loggly.com/inputs/".$api_key."/tag/http/";			
-						
-			$response = wp_remote_post($api_url, [
-				'timeout' => 30,
-				'headers' => $requestHeader,
-				'body' => $log_data,
-			]);
-			
-			//$this->_p($response);
-		}
-	}
 	
 	/**/
 	public function get_remote_access_token_from_license_key(){
@@ -13015,7 +15654,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				'headers' => $requestHeader,
 			);
 			
-			$response = wp_remote_get($rat_url, $params);
+			$response = $this->dash_remote_get($rat_url, $params);
 			$is_res_ok = false;
 			
 			if (is_array( $response )){
@@ -13036,6 +15675,68 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		return $a_token;
 	}
 	
+	/**
+	 * Is the circuit breaker open for one service on this request?
+	 *
+	 * Always read fresh, never snapshotted: an earlier call in the same request can
+	 * trip the breaker, and reusing a stale "closed" reading is exactly what lets
+	 * several timeouts stack onto one page render. Repeated reads are cheap - WP
+	 * caches a missing transient for the rest of the request. Refs #425.
+	 *
+	 * @param string $service         'qbo' or 'dash'.
+	 * @param bool   $connection_page True while rendering the connection settings
+	 *                                page, where the user is explicitly asking us
+	 *                                to attempt the network, so the breaker is
+	 *                                bypassed.
+	 * @return bool
+	 */
+	private function api_breaker_open($service,$connection_page=false){
+		if($connection_page){
+			return false;
+		}
+
+		if(!function_exists('mw_wc_qbo_sync_api_is_down')){
+			return false;
+		}
+
+		return mw_wc_qbo_sync_api_is_down($service);
+	}
+
+	/**
+	 * GET the MyWorks dashboard with a bounded timeout, recording the outcome
+	 * against the dashboard circuit breaker.
+	 *
+	 * These calls had no explicit timeout and so inherited WP's 5s default, which
+	 * is survivable on its own but stacks up with the QBO calls in the same
+	 * request. Bounding them explicitly - and remembering a failure - keeps a
+	 * dashboard outage off the critical path of a page render. Refs #425.
+	 *
+	 * @param string $url    Dashboard endpoint.
+	 * @param array  $params wp_remote_get() args.
+	 * @return array|WP_Error
+	 */
+	private function dash_remote_get($url,$params=array()){
+		if(!isset($params['timeout'])){
+			$params['timeout'] = (function_exists('mw_wc_qbo_sync_is_interactive_request') && mw_wc_qbo_sync_is_interactive_request())?8:20;
+		}
+
+		$response = wp_remote_get($url,$params);
+
+		if(function_exists('mw_wc_qbo_sync_api_trip')){
+			if(is_wp_error($response)){
+				# http_request_failed is WP's transport-level failure: DNS, connect,
+				# or timeout. Anything else is an answer we can act on.
+				if('http_request_failed' === $response->get_error_code()){
+					mw_wc_qbo_sync_api_trip('dash');
+				}
+			}else{
+				mw_wc_qbo_sync_api_clear('dash');
+			}
+		}
+
+		return $response;
+	}
+
 	/**/
 	public function creds($f_remote=false,$check_oauth2_refresh=false){
 		if($this->option_checked('mw_wc_qbo_sync_is_oauth2_qb_connection_fa')){
@@ -13136,7 +15837,7 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				//'timeout' => 10,
 				'headers' => $requestHeader,
 			);
-			$response = wp_remote_get($qc_creds_api_url, $params);
+			$response = $this->dash_remote_get($qc_creds_api_url, $params);
 			
 			//$this->_p($response);
 			$is_res_ok = false;
@@ -13203,9 +15904,9 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				if(!empty($localkey)){
 					update_option('mw_wc_qbo_sync_conn_cred_local_key',$localkey);
 				}
-			}			
+			}
 		}
-		
+
 		//$this->_p($creds);
 		$this->creds = $creds;
 
@@ -13305,16 +16006,16 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 					'headers' => $requestHeader,
 				);
 				
-				$response = wp_remote_get($qc_creds_api_url, $params);		
+				$response = $this->dash_remote_get($qc_creds_api_url, $params);
 				$is_res_ok = false;
-				
+
 				if (is_array( $response )){
 					$response_code = wp_remote_retrieve_response_code( $response );
 					if($response_code == 200){
 						$is_res_ok = true;
 					}
 				}
-				
+
 				if($is_res_ok && $response['body']!=''){
 					$creds = json_decode($response['body']);
 					$creds = (array) $creds;
@@ -13327,8 +16028,8 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 					*/					
 				}
 			}			
-		}		
-		
+		}
+
 		if(!$localkeyvalid && is_array($creds) && !empty($creds)){
 			if(isset($creds['oauth_access_token']) && isset($creds['oauth_refresh_token']) && isset($creds['encryption_key'])){
 				$force_local_encrypt = false;
@@ -13375,9 +16076,9 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				if(!empty($localkey)){
 					update_option('mw_wc_qbo_sync_conn_cred_local_key',$localkey,false);
 				}
-			}		
+			}
 		}
-		
+
 		//$this->_p($creds);
 		$this->creds = $creds;
 	}
@@ -13417,11 +16118,14 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		}		
 
 		$params = array(
-			//'timeout' => 10,
+			// #401 item 5: bound this OAuth-refresh call explicitly. It can run inline on a
+			// front-end request that happens to hit the ~60s token-expiry window; an explicit
+			// timeout keeps a slow/unreachable dashboard from stalling that page render.
+			'timeout' => 15,
 			'headers' => $requestHeader,
 		);
-		
-		$response = wp_remote_get($qco2_cr_api_url, $params);
+
+		$response = $this->dash_remote_get($qco2_cr_api_url, $params);
 		$is_res_ok = false;
 		
 		if (is_array( $response )){
@@ -13924,12 +16628,15 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 		echo '<pre style="background:white;">';
 		if(is_object($item) || is_array($item)){
 			if($dump){
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_dump, QITStandard.PHP.DebugCode.DebugFunctionFound -- Debug helper function
 				var_dump($item);
 			}else{
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_print_r, QITStandard.PHP.DebugCode.DebugFunctionFound -- Debug helper function
 				print_r($item);
 			}
 		}else{
 			if($dump){
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_dump, QITStandard.PHP.DebugCode.DebugFunctionFound -- Debug helper function
 				var_dump($item);
 			}else{
 				echo esc_html($item);
@@ -14659,10 +17366,31 @@ jQuery(document).ready(function($) {
 
 	/************************************************************---------------------------------******************************************************/
 
+	/**
+	 * Relax the DB session (allow big selects + drop ONLY_FULL_GROUP_BY) once per request,
+	 * lazily, the first time the plugin runs one of its own read queries.
+	 *
+	 * Previously fired unconditionally on `init` for every request (front-end shoppers
+	 * included); it now runs only when a plugin GROUP BY / big-join read actually executes,
+	 * so plain page views no longer pay two SET SESSION round trips. See issue #401 item 1.
+	 */
+	public function mw_wc_qbo_sync_ensure_big_select_join() {
+		static $done = false;
+		if ( $done ) {
+			return;
+		}
+		$done = true;
+		global $wpdb;
+		// System session configuration, no user input; run once per request.
+		$wpdb->query( 'SET SESSION SQL_BIG_SELECTS = 1' ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$wpdb->query( "SET SESSION sql_mode=(SELECT REPLACE(@@sql_mode,'ONLY_FULL_GROUP_BY',''))" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+	}
+
 	public function get_data($query){
 		global $wpdb;
 		$query = trim($query);
 		if($query!=''){
+			$this->mw_wc_qbo_sync_ensure_big_select_join();
 			return $wpdb->get_results($query,ARRAY_A); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
 		}
 	}
@@ -14671,6 +17399,7 @@ jQuery(document).ready(function($) {
 		global $wpdb;
 		$query = trim($query);
 		if($query!=''){
+			$this->mw_wc_qbo_sync_ensure_big_select_join();
 			return $wpdb->get_row($query,ARRAY_A); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
 		}
 	}
@@ -14794,10 +17523,10 @@ jQuery(document).ready(function($) {
 					*/
 					
 					if($return){
-						$options.='<option'.$odsbl.' value="'.esc_attr($value[$s_key]).'" '.$sel_text.'>'.$this->escape(stripslashes($value[$s_val])).'</option>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+						$options.='<option'.$odsbl.' value="'.esc_attr($value[$s_key]).'" '.$sel_text.'>'.esc_html(stripslashes($value[$s_val])).'</option>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 					}else{
-						// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- $this->escape() already provides escaping
-						echo '<option'.$odsbl.' value="'.esc_attr($value[$s_key]).'" '.$sel_text.'>'.$this->escape(stripslashes($value[$s_val])).'</option>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+						// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- esc_html() provides escaping
+						echo '<option'.$odsbl.' value="'.esc_attr($value[$s_key]).'" '.$sel_text.'>'.esc_html(stripslashes($value[$s_val])).'</option>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 					}
 
 				}else{
@@ -14807,18 +17536,18 @@ jQuery(document).ready(function($) {
                     }else{
                         if($key == $selected){$sel_text = 'selected="selected"';}
                     }
-					
+
 					/**/
-					$odsbl = '';					
+					$odsbl = '';
 					if(is_array($dsbl_arr) && isset($dsbl_arr[$key])){
 						$odsbl = ' disabled';
 					}
-					
+
 					if($return){
-						$options.='<option'.$odsbl.' value="'.esc_attr($key).'" '.$sel_text.'>'.$this->escape(stripslashes($value)).'</option>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+						$options.='<option'.$odsbl.' value="'.esc_attr($key).'" '.$sel_text.'>'.esc_html(stripslashes($value)).'</option>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 					}else{
-						// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- $this->escape() already provides escaping
-						echo '<option'.$odsbl.' value="'.esc_attr($key).'" '.$sel_text.'>'.$this->escape(stripslashes($value)).'</option>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+						// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- esc_html() provides escaping
+						echo '<option'.$odsbl.' value="'.esc_attr($key).'" '.$sel_text.'>'.esc_html(stripslashes($value)).'</option>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 					}
 
 				}
@@ -16116,7 +18845,7 @@ jQuery(document).ready(function($) {
 				$pd_tmp_arr['wc_product_type'] = $this->get_product_type_by_id($rd['ID']);
 
 				$ext_cq = "
-				SELECT pmap.quickbook_product_id, pmap.class_id, qp.name as qp_name, qp.sku as qp_sku, qp.product_type as qp_product_type
+				SELECT pmap.quickbook_product_id, pmap.class_id, pmap.dimension_ids AS dimension_id, qp.name as qp_name, qp.sku as qp_sku, qp.product_type as qp_product_type
 				FROM ".$wpdb->posts." p
 				LEFT JOIN " . $wpdb->prefix . "mw_wc_qbo_sync_product_pairs pmap ON p.ID = pmap.wc_product_id
 				LEFT JOIN " . $wpdb->prefix . "mw_wc_qbo_sync_qbo_items qp ON pmap.quickbook_product_id = qp.itemid
@@ -16126,6 +18855,7 @@ jQuery(document).ready(function($) {
 				$ext_data =  $this->get_row($ext_cq);
 				$pd_tmp_arr['quickbook_product_id'] = (!empty($ext_data) && isset($ext_data['quickbook_product_id']))?$ext_data['quickbook_product_id']:'';
 				$pd_tmp_arr['class_id'] = (!empty($ext_data) && isset($ext_data['class_id']))?$ext_data['class_id']:'';
+				$pd_tmp_arr['dimension_id'] = (!empty($ext_data) && isset($ext_data['dimension_id']))?$ext_data['dimension_id']:'';
 
 				$pd_tmp_arr['qp_name'] = (!empty($ext_data) && isset($ext_data['qp_name']))?$ext_data['qp_name']:'';
 				$pd_tmp_arr['qp_sku'] = (!empty($ext_data) && isset($ext_data['qp_sku']))?$ext_data['qp_sku']:'';
@@ -16343,17 +19073,18 @@ jQuery(document).ready(function($) {
 				$pd_tmp_arr['parent_name'] = $parent_name;
 				
 				$ext_cq = "
-				SELECT pmap.quickbook_product_id, pmap.class_id, qp.name as qp_name, qp.sku as qp_sku, qp.product_type as qp_product_type
+				SELECT pmap.quickbook_product_id, pmap.class_id, pmap.dimension_ids AS dimension_id, qp.name as qp_name, qp.sku as qp_sku, qp.product_type as qp_product_type
 				FROM ".$wpdb->posts." p
 				LEFT JOIN " . $wpdb->prefix . "mw_wc_qbo_sync_variation_pairs pmap ON p.ID = pmap.wc_variation_id
 				LEFT JOIN " . $wpdb->prefix . "mw_wc_qbo_sync_qbo_items qp ON pmap.quickbook_product_id = qp.itemid
 				WHERE p.ID = ".$rd['ID']."
 				LIMIT 0,1
 				";
-				
+
 				$ext_data =  $this->get_row($ext_cq);
 				$pd_tmp_arr['quickbook_product_id'] = (!empty($ext_data) && isset($ext_data['quickbook_product_id']))?$ext_data['quickbook_product_id']:'';
 				$pd_tmp_arr['class_id'] = (!empty($ext_data) && isset($ext_data['class_id']))?$ext_data['class_id']:'';
+				$pd_tmp_arr['dimension_id'] = (!empty($ext_data) && isset($ext_data['dimension_id']))?$ext_data['dimension_id']:'';
 
 				$pd_tmp_arr['qp_name'] = (!empty($ext_data) && isset($ext_data['qp_name']))?$ext_data['qp_name']:'';
 				$pd_tmp_arr['qp_sku'] = (!empty($ext_data) && isset($ext_data['qp_sku']))?$ext_data['qp_sku']:'';
@@ -16593,12 +19324,14 @@ jQuery(document).ready(function($) {
 		//$this->_p($q_data);
 		
 		if(is_array($q_data) && !empty($q_data)){
+			// Prime meta cache for all orders in one query instead of one query per order
+			update_meta_cache('post', array_column($q_data, 'ID'));
 			foreach($q_data as $rd){
 				$od_tmp_arr = array();
 				$od_tmp_arr['ID'] = $rd['ID'];
 				$od_tmp_arr['post_status'] = $rd['post_status'];
 				$od_tmp_arr['post_date'] = $rd['post_date'];
-				
+
 				$o_meta = get_post_meta($rd['ID']);
 				$od_tmp_arr['billing_first_name'] = (is_array($o_meta) && isset($o_meta['_billing_first_name'][0]))?$o_meta['_billing_first_name'][0]:'';
 				$od_tmp_arr['billing_last_name'] = (is_array($o_meta) && isset($o_meta['_billing_last_name'][0]))?$o_meta['_billing_last_name'][0]:'';
@@ -16634,11 +19367,51 @@ jQuery(document).ready(function($) {
 	}
 	
 	/**
-	 * HPOS compatible version of count_order_list
+	 * HPOS compatible version of count_order_list — uses SELECT COUNT to avoid loading all rows
 	 */
 	public function count_order_list_hpos($search_txt='',$date_from='',$date_to='',$status=''){
-		$orders = $this->get_order_list_hpos($search_txt,'',$date_from,$date_to,$status);	
-		return count($orders);
+		global $wpdb;
+		$ext_whr = '';
+		$ext_join = " LEFT JOIN {$wpdb->prefix}wc_order_addresses addr_bill ON ( addr_bill.order_id = o.id AND addr_bill.address_type = 'billing' ) ";
+
+		$onc_mf = $this->get_woo_ord_number_key_field();
+
+		if($this->is_pl_res_tml()){
+			$wp_date_time_c = $this->now();
+			$last_30_days_dt = date('Y-m-d H:i:s', strtotime('-'.$this->get_hd_ldys_lmt().' days', strtotime($wp_date_time_c)));
+			$ext_whr = " AND o.date_created_gmt BETWEEN '{$last_30_days_dt}' AND '{$wp_date_time_c}' ";
+		}
+
+		$search_txt = $this->sanitize($search_txt);
+		if($search_txt!=''){
+			if(!empty($onc_mf)){
+				$ext_join .=" LEFT JOIN {$wpdb->prefix}wc_orders_meta om_custom_number ON ( om_custom_number.order_id = o.id AND om_custom_number.meta_key = '{$onc_mf}' ) ";
+				$search_term = '%' . $wpdb->esc_like($search_txt) . '%';
+				$ext_whr .=$wpdb->prepare(" AND ( addr_bill.first_name LIKE %s OR addr_bill.last_name LIKE %s OR addr_bill.company LIKE %s OR CONCAT(addr_bill.first_name,' ', addr_bill.last_name) LIKE %s OR o.id = %s OR om_custom_number.meta_value = %s ) ",$search_term,$search_term,$search_term,$search_term,$search_txt,$search_txt);
+			}else{
+				$search_term = '%' . $wpdb->esc_like($search_txt) . '%';
+				$ext_whr .=$wpdb->prepare(" AND ( addr_bill.first_name LIKE %s OR addr_bill.last_name LIKE %s OR addr_bill.company LIKE %s OR CONCAT(addr_bill.first_name,' ', addr_bill.last_name) LIKE %s OR o.id = %s ) ",$search_term,$search_term,$search_term,$search_term,$search_txt);
+			}
+		}
+
+		$status = $this->sanitize($status);
+		if($status!=''){
+			$ext_whr .=$wpdb->prepare(" AND o.status = %s",$status);
+		}
+
+		$date_from = $this->sanitize($date_from);
+		if($date_from!=''){
+			$ext_whr .=" AND o.date_created_gmt>='".$date_from." 00:00:00'";
+		}
+
+		$date_to = $this->sanitize($date_to);
+		if($date_to!=''){
+			$ext_whr .=" AND o.date_created_gmt<='".$date_to." 23:59:59'";
+		}
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Dynamic SQL; table name uses $wpdb->prefix, $ext_join and $ext_whr are built from sanitized/prepared fragments
+		$sql = "SELECT COUNT(DISTINCT o.id) FROM `" . esc_sql( $wpdb->prefix . 'wc_orders' ) . "` as o {$ext_join} WHERE o.type = 'shop_order' {$ext_whr}";
+		return (int) $wpdb->get_var( $sql ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
 	}
 
 	/**
@@ -16807,11 +19580,54 @@ jQuery(document).ready(function($) {
 	}
 
 	/**
-	 * HPOS compatible version of count_order_list
+	 * HPOS compatible version of count_wc_payment_list — uses SELECT COUNT to avoid loading all rows
 	 */
 	public function count_wc_payment_list_hpos($search_txt='',$limit='',$date_from='',$date_to=''){
-		$orders = $this->get_wc_payment_list_hpos($search_txt, $limit, $date_from, $date_to);	
-		return count($orders);
+		global $wpdb;
+		$ext_whr = '';
+		$ext_join = '';
+		$onc_mf = $this->get_woo_ord_number_key_field();
+
+		if($this->is_pl_res_tml()){
+			$wp_date_time_c = $this->now();
+			$last_30_days_dt = date('Y-m-d H:i:s', strtotime('-'.$this->get_hd_ldys_lmt().' days', strtotime($wp_date_time_c)));
+			$ext_whr = " AND o.date_created_gmt BETWEEN '{$last_30_days_dt}' AND '{$wp_date_time_c}' ";
+		}
+
+		if($search_txt!='' || $date_from!='' || $date_to!=''){
+			$ext_join .= " LEFT JOIN {$wpdb->prefix}wc_order_addresses addr_bill ON ( addr_bill.order_id = o.id AND addr_bill.address_type = 'billing' ) ";
+		}
+
+		if($date_from!='' || $date_to!=''){
+			$ext_join .= " LEFT JOIN {$wpdb->prefix}wc_order_operational_data op_data ON ( op_data.order_id = o.id ) ";
+		}
+
+		$search_txt = $this->sanitize($search_txt);
+		if($search_txt!=''){
+			if(!empty($onc_mf)){
+				$ext_join .=" LEFT JOIN {$wpdb->prefix}wc_orders_meta om_custom_number ON ( om_custom_number.order_id = o.id AND om_custom_number.meta_key = '{$onc_mf}' ) ";
+				$ext_whr .=$wpdb->prepare(" AND ( addr_bill.first_name LIKE '%%%s%%' OR addr_bill.last_name LIKE '%%%s%%' OR addr_bill.company LIKE '%%%s%%' OR CONCAT(addr_bill.first_name,' ', addr_bill.last_name) LIKE '%%%s%%' OR o.id = %s OR om_custom_number.meta_value = %s OR o.transaction_id = %s ) ",$search_txt,$search_txt,$search_txt,$search_txt,$search_txt,$search_txt,$search_txt); // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.LikeWildcardsInQueryWithPlaceholder
+			}else{
+				$ext_whr .=$wpdb->prepare(" AND ( addr_bill.first_name LIKE '%%%s%%' OR addr_bill.last_name LIKE '%%%s%%' OR addr_bill.company LIKE '%%%s%%' OR CONCAT(addr_bill.first_name,' ', addr_bill.last_name) LIKE '%%%s%%' OR o.id = %s OR o.transaction_id = %s ) ",$search_txt,$search_txt,$search_txt,$search_txt,$search_txt,$search_txt); // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.LikeWildcardsInQueryWithPlaceholder
+			}
+		}
+
+		$date_from = $this->sanitize($date_from);
+		if($date_from!=''){
+			$ext_whr .=" AND op_data.date_paid_gmt>='".$date_from." 00:00:00'";
+		}
+
+		$date_to = $this->sanitize($date_to);
+		if($date_to!=''){
+			$ext_whr .=" AND op_data.date_paid_gmt<='".$date_to." 23:59:59'";
+		}
+
+		$sql = "SELECT COUNT(DISTINCT o.id) FROM {$wpdb->prefix}wc_orders as o {$ext_join}
+		WHERE o.type = 'shop_order' AND o.transaction_id IS NOT NULL AND o.transaction_id != ''
+		AND o.payment_method IS NOT NULL AND o.payment_method != '' {$ext_whr}";
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Dynamic SQL with sanitized values
+		return (int) $wpdb->get_var($sql);
 	}
 	
 	public function count_wc_payment_list($search_txt='',$date_from='',$date_to=''){
@@ -17004,15 +19820,17 @@ jQuery(document).ready(function($) {
 		//$this->_p($q_data);
 		
 		if(is_array($q_data) && !empty($q_data)){
+			// Prime meta cache for all orders in one query instead of one query per order
+			update_meta_cache('post', array_column($q_data, 'ID'));
 			foreach($q_data as $rd){
 				$pmd_tmp_arr = array();
 				$pmd_tmp_arr['order_id'] = $rd['ID'];
 				$pmd_tmp_arr['order_status'] = $rd['post_status'];
 				$pmd_tmp_arr['order_date'] = $rd['post_date'];
-				
+
 				$payment_id = (int) $rd['payment_id'];
 				$pmd_tmp_arr['payment_id'] = $payment_id;
-				
+
 				$pm_meta = get_post_meta($rd['ID']);
 				$pmd_tmp_arr['billing_first_name'] = (is_array($pm_meta) && isset($pm_meta['_billing_first_name'][0]))?$pm_meta['_billing_first_name'][0]:'';
 				$pmd_tmp_arr['billing_last_name'] = (is_array($pm_meta) && isset($pm_meta['_billing_last_name'][0]))?$pm_meta['_billing_last_name'][0]:'';
@@ -17036,6 +19854,12 @@ jQuery(document).ready(function($) {
 				}
 				
 				$pmd_tmp_arr['paypal_txn_fee'] = (is_array($pm_meta) && isset($pm_meta['PayPal Transaction Fee'][0]))?$pm_meta['PayPal Transaction Fee'][0]:'';
+				if(empty($pmd_tmp_arr['paypal_txn_fee'])){
+					$pmd_tmp_arr['paypal_txn_fee'] = (is_array($pm_meta) && isset($pm_meta['_paypal_transaction_fee'][0]))?$pm_meta['_paypal_transaction_fee'][0]:'';
+				}
+				if(empty($pmd_tmp_arr['paypal_txn_fee'])){
+					$pmd_tmp_arr['paypal_txn_fee'] = (is_array($pm_meta) && isset($pm_meta['_paypal_fee'][0]))?$pm_meta['_paypal_fee'][0]:'';
+				}
 				
 				$pmd_tmp_arr['order_number_formatted'] = (is_array($pm_meta) && isset($pm_meta['_order_number_formatted'][0]))?$pm_meta['_order_number_formatted'][0]:'';
 				
@@ -17190,75 +20014,113 @@ jQuery(document).ready(function($) {
 		//var_dump($q_data);die();
 		
 		if(is_array($q_data) && !empty($q_data)){
+			// --- Batch lookups to eliminate N+1 queries ---
+
+			// 1. Batch-fetch qbo_payment_id for all order IDs at once
+			$all_order_ids        = array_column($q_data, 'ID');
+			$id_placeholders      = implode(',', array_fill(0, count($all_order_ids), '%d'));
+			$payment_map_tbl      = esc_sql( $wpdb->prefix . 'mw_wc_qbo_sync_payment_id_map' );
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- placeholders built programmatically from array_fill
+			$map_rows_by_order = $wpdb->get_results(
+				$wpdb->prepare( "SELECT `wc_payment_id`, `qbo_payment_id` FROM `{$payment_map_tbl}` WHERE `wc_payment_id` IN ($id_placeholders) AND `is_wc_order` = 0", ...$all_order_ids ), // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- table name is a $wpdb->prefix concatenation run through esc_sql, not user input; values go through prepare()
+				ARRAY_A
+			);
+			$payment_map_by_order_id = array();
+			foreach((array)$map_rows_by_order as $mr){ $payment_map_by_order_id[(int)$mr['wc_payment_id']] = $mr['qbo_payment_id']; }
+
+			// 2. Batch-fetch postmeta meta_id for all transaction IDs (for legacy payment map fallback)
+			$all_txn_ids = array_filter(array_column($q_data, 'transaction_id'));
+			$txn_meta_id_lookup       = array(); // transaction_id => meta_id
+			$payment_map_by_meta_id   = array(); // meta_id       => qbo_payment_id
+			if(!empty($all_txn_ids)){
+				$txn_placeholders = implode(',', array_fill(0, count($all_txn_ids), '%s'));
+				$postmeta_tbl     = esc_sql( $wpdb->postmeta );
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- placeholders built programmatically from array_fill
+				$meta_rows = $wpdb->get_results(
+					$wpdb->prepare("SELECT meta_id, meta_value FROM `{$postmeta_tbl}` WHERE meta_key = '_transaction_id' AND meta_value IN ($txn_placeholders)", ...$all_txn_ids), // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- table name comes from $wpdb->postmeta, not user input; values go through prepare()
+					ARRAY_A
+				);
+				foreach((array)$meta_rows as $mr){ $txn_meta_id_lookup[$mr['meta_value']] = (int)$mr['meta_id']; }
+
+				// 3. Batch-fetch qbo_payment_id for all meta_ids
+				$all_meta_ids = array_values($txn_meta_id_lookup);
+				if(!empty($all_meta_ids)){
+					$meta_id_placeholders = implode(',', array_fill(0, count($all_meta_ids), '%d'));
+					// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- placeholders built programmatically from array_fill
+					$map_rows_by_meta = $wpdb->get_results(
+						$wpdb->prepare("SELECT `wc_payment_id`, `qbo_payment_id` FROM `{$payment_map_tbl}` WHERE `wc_payment_id` IN ($meta_id_placeholders) AND `is_wc_order` = 0", ...$all_meta_ids), // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- table name is a $wpdb->prefix concatenation run through esc_sql, not user input; values go through prepare()
+						ARRAY_A
+					);
+					foreach((array)$map_rows_by_meta as $mr){ $payment_map_by_meta_id[(int)$mr['wc_payment_id']] = $mr['qbo_payment_id']; }
+				}
+			}
+			// --- End batch lookups ---
+
 			foreach($q_data as $rd){
 				$pmd_tmp_arr = array();
 				$pmd_tmp_arr['order_id'] = $rd['ID'];
 				$pmd_tmp_arr['order_status'] = $rd['post_status'];
 				$pmd_tmp_arr['order_date'] = $rd['post_date'];
-				
-				// For HPOS, use order ID directly as payment_id 
+
+				// For HPOS, use order ID directly as payment_id
 				// Also get the meta_id from postmeta table for transaction_id for compatibility
 				$transaction_id = $rd['transaction_id'] ?? '';
 
 				$pmd_tmp_arr['payment_id'] = $rd['ID'];
-				
+
 				$pmd_tmp_arr['billing_first_name'] = $rd['billing_first_name'] ?? '';
 				$pmd_tmp_arr['billing_last_name'] = $rd['billing_last_name'] ?? '';
 				$pmd_tmp_arr['billing_company'] = $rd['billing_company'] ?? '';
-				
+
 				$pmd_tmp_arr['order_total'] = $rd['order_total'] ? number_format((float)$rd['order_total'], 2, '.', '') : '';
 				$pmd_tmp_arr['order_key'] = $rd['order_key'] ?? '';
 				$pmd_tmp_arr['customer_user'] = $rd['customer_id'] ?? '';
 				$pmd_tmp_arr['order_currency'] = $rd['order_currency'] ?? '';
-				
+
 				$pmd_tmp_arr['transaction_id'] = $transaction_id;
 				$pmd_tmp_arr['paid_date'] = $rd['paid_date'] ?? '';
-				
+
 				$pmd_tmp_arr['payment_method'] = $rd['payment_method'] ?? '';
 				$pmd_tmp_arr['payment_method_title'] = $rd['payment_method_title'] ?? '';
-				
+
 				$pmd_tmp_arr['stripe_txn_fee'] = $rd['stripe_fee'] ?? '';
 				if(empty($pmd_tmp_arr['stripe_txn_fee'])){
 					$pmd_tmp_arr['stripe_txn_fee'] = $rd['stripe_fee2'] ?? '';
 				}
-				
+
 				$pmd_tmp_arr['paypal_txn_fee'] = $rd['paypal_fee'] ?? '';
-				
+
 				$pmd_tmp_arr['order_number_formatted'] = $rd['order_number_formatted'] ?? '';
 				$pmd_tmp_arr['_alg_wc_custom_order_number'] = $rd['_alg_wc_custom_order_number'] ?? '';
-				
+
 				// Handle custom order number field
 				if(!empty($onc_mf) && isset($rd['custom_order_number'])){
 					$pmd_tmp_arr[$onc_mf] = $rd['custom_order_number'] ?? '';
 				}
-				
+
 				// Handle wconmkn field
 				if(!empty($wconmkn_key) && isset($rd['wconmkn_value'])){
 					$pmd_tmp_arr[$wconmkn_key] = $rd['wconmkn_value'] ?? '';
 				}
-				
-				$qbo_payment_id = '';
-				
-				$pm_id_map_data = $this->get_row($wpdb->prepare("SELECT `qbo_payment_id` FROM {$wpdb->prefix}mw_wc_qbo_sync_payment_id_map WHERE `wc_payment_id` = %d AND `is_wc_order` = 0 ",$pmd_tmp_arr['payment_id']));
 
-				// For Legacy Orders
-				if(empty($pm_id_map_data)) {
-					// Get meta_id from postmeta table for transaction_id if transaction_id exists
-					if(!empty($transaction_id)){
-						$meta_id_result = $wpdb->get_var($wpdb->prepare("SELECT meta_id FROM {$wpdb->postmeta} WHERE meta_key = '_transaction_id' AND meta_value = %s LIMIT 1", $transaction_id));
-						if($meta_id_result){
-							$pmd_tmp_arr['payment_id'] = $meta_id_result;
-						}
+				// Resolve qbo_payment_id from batch-fetched maps (no per-row DB queries)
+				// payment_id always stays as order_id in HPOS mode so mw_qbo_wc_order_payment()
+				// can call wc_get_order() with the correct ID.
+				$qbo_payment_id = '';
+				$order_id_int = (int)$rd['ID'];
+				if(isset($payment_map_by_order_id[$order_id_int])){
+					$qbo_payment_id = $payment_map_by_order_id[$order_id_int];
+				} elseif(!empty($transaction_id) && isset($txn_meta_id_lookup[$transaction_id])){
+					$meta_id = $txn_meta_id_lookup[$transaction_id];
+					// Do NOT override payment_id with meta_id -- keep it as order_id for HPOS push compatibility.
+					// Only use meta_id locally to resolve legacy qbo_payment_id from the map table.
+					if(isset($payment_map_by_meta_id[$meta_id])){
+						$qbo_payment_id = $payment_map_by_meta_id[$meta_id];
 					}
-					$pm_id_map_data = $this->get_row($wpdb->prepare("SELECT `qbo_payment_id` FROM {$wpdb->prefix}mw_wc_qbo_sync_payment_id_map WHERE `wc_payment_id` = %d AND `is_wc_order` = 0 ",$pmd_tmp_arr['payment_id']));
 				}
-				
-				if(is_array($pm_id_map_data) && isset($pm_id_map_data['qbo_payment_id'])){
-					$qbo_payment_id = $pm_id_map_data['qbo_payment_id'];
-				}
-				
+
 				$pmd_tmp_arr['qbo_payment_id'] = $qbo_payment_id;
-				
+
 				$r_data[] = $pmd_tmp_arr;
 			}
 		}
@@ -17269,6 +20131,54 @@ jQuery(document).ready(function($) {
 	
 	/**/
 	public function count_refund_list($search_txt='',$date_from='',$date_to='',$status=''){
+		global $wpdb;
+
+		// Same filters as get_refund_list()'s HPOS branch, so the count matches the rows listed.
+		// Without it the Push > Refunds total was always 0 under HPOS with compatibility sync off.
+		if ( $this->is_hpos_enabled() ) {
+			$orders_table = esc_sql( $wpdb->prefix . 'wc_orders' );
+			$where        = array( 'o.type = %s', 'o.parent_order_id > 0' );
+			$args         = array( 'shop_order_refund' );
+
+			if ( $this->is_pl_res_tml() ) {
+				$wp_date_time_c  = $this->now();
+				$last_30_days_dt = date( 'Y-m-d H:i:s', strtotime( '-' . $this->get_hd_ldys_lmt() . ' days', strtotime( $wp_date_time_c ) ) ); // phpcs:ignore WordPress.DateTime.RestrictedFunctions.date_date -- same window as get_refund_list().
+				$where[]         = 'o.date_created_gmt BETWEEN %s AND %s';
+				$args[]          = $last_30_days_dt;
+				$args[]          = $wp_date_time_c;
+			}
+
+			$search_txt = $this->sanitize( $search_txt );
+			if ( '' !== $search_txt ) {
+				$where[] = '( o.id = %d OR o.parent_order_id = %d )';
+				$args[]  = $search_txt;
+				$args[]  = $search_txt;
+			}
+
+			$status = $this->sanitize( $status );
+			if ( '' !== $status ) {
+				$where[] = 'o.status = %s';
+				$args[]  = $status;
+			}
+
+			$date_from = $this->sanitize( $date_from );
+			if ( '' !== $date_from ) {
+				$where[] = 'o.date_created_gmt >= %s';
+				$args[]  = $date_from . ' 00:00:00';
+			}
+
+			$date_to = $this->sanitize( $date_to );
+			if ( '' !== $date_to ) {
+				$where[] = 'o.date_created_gmt <= %s';
+				$args[]  = $date_to . ' 23:59:59';
+			}
+
+			// Table name escaped with esc_sql() above; every value is bound below.
+			$sql = "SELECT COUNT(DISTINCT o.id) FROM `{$orders_table}` o WHERE " . implode( ' AND ', $where );
+			$sql = $wpdb->prepare( $sql, $args ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- placeholders only; table name escaped above.
+			return $wpdb->get_var( $sql ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.DirectDatabaseQuery -- prepared above.
+		}
+
 		$ext_whr = '';
 		if($this->is_pl_res_tml()){
 			//$ext_whr = " AND p.post_date BETWEEN NOW() - INTERVAL 30 DAY AND NOW() ";
@@ -17680,54 +20590,65 @@ jQuery(document).ready(function($) {
 		}		
 	}
 	
+	public function get_customer_ref_from_invoice($qbo_inv_id, $type=''){
+		if(!$this->is_connected()){
+			return 0;
+		}
+		$qbo_inv_id = (int) $qbo_inv_id;
+		$Context = $this->Context;
+		$realm = $this->realm;
+		if($type == 'SalesReceipt'){
+			$Service = new QuickBooks_IPP_Service_SalesReceipt();
+			$items = $Service->query($Context, $realm, "SELECT CustomerRef FROM SalesReceipt WHERE Id = '" . esc_sql($qbo_inv_id) . "' ");
+		}elseif($type == 'CreditMemo'){
+			$Service = new QuickBooks_IPP_Service_CreditMemo();
+			$items = $Service->query($Context, $realm, "SELECT CustomerRef FROM CreditMemo WHERE Id = '" . esc_sql($qbo_inv_id) . "' ");
+		}else{
+			$Service = new QuickBooks_IPP_Service_Invoice();
+			$items = $Service->query($Context, $realm, "SELECT CustomerRef FROM Invoice WHERE Id = '" . esc_sql($qbo_inv_id) . "' ");
+		}
+		if($items && is_array($items) && !empty($items)){
+			return (int) $this->qbo_clear_braces($items[0]->getCustomerRef());
+		}
+		return 0;
+	}
+
 	public function get_qb_customer_invoice_pdf($qb_customer_id,$qbo_inv_id,$type=''){
 		if($this->is_connected() && !$this->is_plg_lc_p_l()){
 			$qb_customer_id = (int) $qb_customer_id;
 			$qbo_inv_id = (int) $qbo_inv_id;
-			
+
 			if($qb_customer_id > 0 && $qbo_inv_id > 0){
 				$Context = $this->Context;
 				$realm = $this->realm;
-				
-				//
-				$cuc_mwc = current_user_can('manage_woocommerce');
-				$pdf_ref = isset($_SERVER['HTTP_REFERER'])?sanitize_url($_SERVER['HTTP_REFERER']):'';
-				if($cuc_mwc && strpos($pdf_ref, '/post.php?post=') !== false && strpos($pdf_ref, '&action=edit') !== false){
-					$this->set_session_val('pdf_referer',$pdf_ref);
-				}
-				
-				$s_pdf_ref = $this->get_session_val('pdf_referer');
-				
+
+				# The CustomerRef restriction below is the ownership check on the customer-account
+				# path, and it used to be dropped whenever a 'pdf_referer' session flag was set.
+				# That flag was set from $_SERVER['HTTP_REFERER'] - a client-supplied header - so a
+				# logged-in customer could spoof it once, have it persist for the whole session, and
+				# then read every invoice, sales receipt and credit memo in the company file by id.
+				# The restriction is now unconditional. The admin path is unaffected: it passes the
+				# CustomerRef read off the requested document, so the clause matches by construction.
+				# Refs #419
+
 				if($type == 'SalesReceipt'){
 					$SalesReceiptService = new QuickBooks_IPP_Service_SalesReceipt();
-					if($cuc_mwc && !empty($s_pdf_ref)){
-						$sql = "SELECT * FROM SalesReceipt WHERE Id = '" . esc_sql($qbo_inv_id) . "' ";
-					}else{
-						$sql = "SELECT * FROM SalesReceipt WHERE Id = '" . esc_sql($qbo_inv_id) . "' AND CustomerRef = '" . esc_sql($qb_customer_id) . "' ";
-					}
-					
+					$sql = "SELECT * FROM SalesReceipt WHERE Id = '" . esc_sql($qbo_inv_id) . "' AND CustomerRef = '" . esc_sql($qb_customer_id) . "' ";
+
 					$items = $SalesReceiptService->query($Context, $realm, $sql);
 				}elseif($type == 'CreditMemo'){
 					$CreditMemoService = new QuickBooks_IPP_Service_CreditMemo();
-					if($cuc_mwc && !empty($s_pdf_ref)){
-						$sql = "SELECT * FROM CreditMemo WHERE Id = '" . esc_sql($qbo_inv_id) . "' ";
-					}else{
-						$sql = "SELECT * FROM CreditMemo WHERE Id = '" . esc_sql($qbo_inv_id) . "' AND CustomerRef = '" . esc_sql($qb_customer_id) . "' ";
-					}
-					
+					$sql = "SELECT * FROM CreditMemo WHERE Id = '" . esc_sql($qbo_inv_id) . "' AND CustomerRef = '" . esc_sql($qb_customer_id) . "' ";
+
 					$items = $CreditMemoService->query($Context, $realm, $sql);
 				}else{
 					$InvoiceService = new QuickBooks_IPP_Service_Invoice();
-					if($cuc_mwc && !empty($s_pdf_ref)){
-						$sql = "SELECT * FROM Invoice WHERE Id = '" . esc_sql($qbo_inv_id) . "' ";
-					}else{
-						$sql = "SELECT * FROM Invoice WHERE Id = '" . esc_sql($qbo_inv_id) . "' AND CustomerRef = '" . esc_sql($qb_customer_id) . "' ";
-					}
-					
-					$items = $InvoiceService->query($Context, $realm, $sql);					
+					$sql = "SELECT * FROM Invoice WHERE Id = '" . esc_sql($qbo_inv_id) . "' AND CustomerRef = '" . esc_sql($qb_customer_id) . "' ";
+
+					$items = $InvoiceService->query($Context, $realm, $sql);
 				}
-				
-				
+
+
 				if($items && is_array($items) && !empty($items)){
 					if($type == 'SalesReceipt'){
 						$inv_file_name = 'quickbooks_salesreceipt_'.$qbo_inv_id.'.pdf';
@@ -17735,18 +20656,18 @@ jQuery(document).ready(function($) {
 						$inv_file_name = 'quickbooks_creditmemo_'.$qbo_inv_id.'.pdf';
 					}else{
 						$inv_file_name = 'quickbooks_invoice_'.$qbo_inv_id.'.pdf';
-					}					
-					
+					}
+
 					/*
 					header("Content-type: application/x-pdf");
 					header("Content-Disposition: attachment; filename=$inv_file_name");
 					*/
-					
+
 					header('Content-type: application/pdf');
 					header("Content-Disposition: inline; filename=$inv_file_name");
 					header('Content-Transfer-Encoding: binary');
 					header('Accept-Ranges: bytes');
-					
+
 					if($type == 'SalesReceipt'){
 						print $SalesReceiptService->pdf($Context, $realm, $qbo_inv_id); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 					}elseif($type == 'CreditMemo'){
@@ -17754,11 +20675,30 @@ jQuery(document).ready(function($) {
 					}else{
 						print $InvoiceService->pdf($Context, $realm, $qbo_inv_id); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 					}
-					
+
 					exit(0);
+				}else{
+					$doc_type = !empty($type) ? $type : 'Invoice';
+					// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log, QITStandard.PHP.DebugCode.DebugFunctionFound -- Legitimate error logging
+					error_log("MyWorks PDF Error: {$doc_type} ID {$qbo_inv_id} not found in QuickBooks or no access for Customer ID {$qb_customer_id}");
+					echo esc_html( "Error: {$doc_type} not found in QuickBooks or you don't have permission to view it." );
 				}
+			}else{
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log, QITStandard.PHP.DebugCode.DebugFunctionFound -- Legitimate error logging
+				error_log('MyWorks PDF Error: Invalid IDs - QB Customer ID: ' . $qb_customer_id . ', Invoice ID: ' . $qbo_inv_id);
+				echo 'Error: Invalid customer or invoice ID.';
 			}
-		}		
+		}else{
+			if(!$this->is_connected()){
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log, QITStandard.PHP.DebugCode.DebugFunctionFound -- Legitimate error logging
+				error_log('MyWorks PDF Error: Not connected to QuickBooks');
+				echo 'Error: Not connected to QuickBooks. Please check your connection settings.';
+			}elseif($this->is_plg_lc_p_l()){
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log, QITStandard.PHP.DebugCode.DebugFunctionFound -- Legitimate error logging
+				error_log('MyWorks PDF Error: Plugin license issue');
+				echo 'Error: Plugin license issue. Please contact support.';
+			}
+		}
 	}
 	
 	//Pull QuickBooks Inventory
@@ -17882,15 +20822,13 @@ jQuery(document).ready(function($) {
 			if (!empty($order_id)) {
 				$order = wc_get_order($order_id);
 				
-				// Get payment method specific fees
+				// Get transaction fee using comprehensive detection across all payment gateways
 				$stripe_fee = '';
 				$paypal_fee = '';
 				$payment_method = $order->get_payment_method();
-				
-				if ($payment_method == 'stripe') {
-					$stripe_fee = $order->get_meta('Stripe Fee') ?: $order->get_meta('_stripe_fee');
-				} elseif ($payment_method == 'paypal') {
-					$paypal_fee = $order->get_meta('PayPal Transaction Fee');
+				$_txn_fee_data = $this->get_order_txn_fee_data_by_id($order->get_id());
+				if(!empty($_txn_fee_data['t_f_amnt'])){
+					$stripe_fee = $_txn_fee_data['t_f_amnt']; // stored in stripe_fee slot; both slots are checked downstream
 				}
 				
 				$payment_row = array(
@@ -17957,10 +20895,10 @@ jQuery(document).ready(function($) {
 		ON ( pm11.post_id = p.ID AND pm11.meta_key =  '_payment_method_title' )
 		
 		LEFT JOIN ".$wpdb->postmeta." pm12
-		ON ( pm12.post_id = p.ID AND pm10.meta_value = 'stripe' AND (pm12.meta_key =  'Stripe Fee' OR pm12.meta_key =  '_stripe_fee') )
-		
+		ON ( pm12.post_id = p.ID AND (pm12.meta_key =  'Stripe Fee' OR pm12.meta_key =  '_stripe_fee') )
+
 		LEFT JOIN ".$wpdb->postmeta." pm13
-		ON ( pm13.post_id = p.ID AND pm10.meta_value = 'paypal' AND pm13.meta_key =  'PayPal Transaction Fee' )
+		ON ( pm13.post_id = p.ID AND pm13.meta_key =  'PayPal Transaction Fee' )
 
 		WHERE
 		p.post_type = 'shop_order'
@@ -18010,6 +20948,86 @@ jQuery(document).ready(function($) {
 	}
 	
 	//
+	/**
+	 * Why the last quick refresh stopped part way, or '' when it completed. Refs #466
+	 *
+	 * @return string
+	 */
+	public function get_last_refresh_error(){
+		return $this->last_refresh_error;
+	}
+
+	/**
+	 * Whether the last save_all_* call gave up without reading its whole list. A read that
+	 * succeeded and found nothing is NOT a failure. Refs #466
+	 *
+	 * @return bool
+	 */
+	public function list_read_failed(){
+		return $this->last_list_read_failed;
+	}
+
+	/**
+	 * Record a QuickBooks read that failed part way through a refresh, and leave a message the
+	 * caller can show. The cached list and the mappings are left exactly as they were: a short
+	 * list used to be written over them and every mapping missing from it deleted. Refs #466
+	 *
+	 * @param string $what     What was being read, in the words a merchant sees ('products').
+	 * @param object $Service  The IPP service whose query returned false.
+	 * @return bool            Always false, so a caller can return this directly.
+	 */
+	private function set_refresh_failure($what,$Service){
+		$err_detail = '';
+		if(is_object($Service) && method_exists($Service,'errorCode')){
+			$err_detail = trim($Service->errorCode().' '.$Service->errorText());
+		}
+		if($err_detail==''){
+			$err_detail = __('no error detail was returned','mw_wc_qbo_sync');
+		}
+
+		$this->last_refresh_error = sprintf(
+			/* translators: 1: what was being read, such as products. 2: the QuickBooks error. */
+			__('The QuickBooks %1$s list could not be read in full, so nothing was changed. Please try again. (%2$s)','mw_wc_qbo_sync'),
+			$what,
+			$err_detail
+		);
+
+		$this->save_log('Quick Refresh Failed',$this->last_refresh_error,'Refresh',0);
+
+		return false;
+	}
+
+	/**
+	 * Record a refresh whose QuickBooks read succeeded but whose rows the database refused, part or
+	 * all. The cached list may now be short, so the mapping cleaners must not run against it: they
+	 * delete every mapping whose item is missing. Refs #466
+	 *
+	 * @param string $what     What was being saved, in the words a merchant sees ('products').
+	 * @param string $db_error The first error the database gave, captured when it happened.
+	 * @return bool            Always false, so a caller can return this directly.
+	 */
+	private function set_refresh_save_failure($what,$db_error){
+		if('' === $db_error){
+			$db_error = __('no error detail was returned','mw_wc_qbo_sync');
+		}else{
+			// MySQL quotes the offending value ("Duplicate entry 'jane@example.com' for key ..."), and
+			// this text reaches the log and the daily log email. Blank the value; the error type and
+			// the column or key name are what diagnose it. Refs #466
+			$db_error = preg_replace("/\b(entry|value:?)\s+'.*?'(?=\s+for\s)/i","$1 '…'",$db_error);
+		}
+
+		$this->last_refresh_error = sprintf(
+			/* translators: 1: what was being saved, such as products. 2: the database error. */
+			__('The QuickBooks %1$s list was read, but part of it could not be saved, so your mappings were left as they were. Please try again. (%2$s)','mw_wc_qbo_sync'),
+			$what,
+			$db_error
+		);
+
+		$this->save_log('Quick Refresh Failed',$this->last_refresh_error,'Refresh',0);
+
+		return false;
+	}
+
 	public function quick_refresh_qbo_vendors(){
 		if($this->is_connected()){
 			global $wpdb;
@@ -18020,22 +21038,39 @@ jQuery(document).ready(function($) {
 			$VendorService = new QuickBooks_IPP_Service_Term();
 			$qboMaxLimit = $this->qbo_query_limit;
 			$totalCount = $VendorService->query($Context, $realm, "SELECT COUNT(*)  FROM Vendor");
+
+			// A failed query returns false, and (1000 >= false) is true, so a count lost to a
+			// timeout used to cap the rebuild at a single page of 1000. Refs #466
+			if($totalCount === false){
+				return $this->set_refresh_failure('vendors',$VendorService);
+			}
+
 			$batchCount =  ($qboMaxLimit >= $totalCount) ? 1 : ceil($totalCount / $qboMaxLimit);
 
-			$table = $wpdb->prefix.'mw_wc_qbo_sync_qbo_vendors';
+			// esc_sql() because the name is interpolated into the DELETE, TRUNCATE and INSERT
+			// below; it is $wpdb->prefix plus a literal, so this is belt and braces. Refs #466
+			$table = esc_sql( $wpdb->prefix . 'mw_wc_qbo_sync_qbo_vendors' );
 
-			//if not truncate permission
-			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Hardcoded table name and condition for bulk delete
-			$wpdb->query("DELETE FROM `".$table."` WHERE `id` > 0 ");
-			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Hardcoded table name for bulk truncate
-			$wpdb->query("TRUNCATE TABLE `".$table."` ");
 			
+			// Every page is read before the table is touched. This routine empties the table and
+			// clear_vendor_invalid_mappings() then deletes every mapping whose row is missing
+			// from it, so a page lost to a timeout used to take the mappings with it. Refs #466
+			$qrv_val_rows = array();
+			$qrv_columns = array();
+			$qrv_insert_failed = false;
+			$qrv_insert_error = '';
 			$total_vendor_added = 0;
 			for ($i=0; $i<$batchCount; $i++) {
 				$startPos = $i*$qboMaxLimit;
 				$vendors = $VendorService->query($Context, $realm, "SELECT * FROM Vendor STARTPOSITION $startPos MaxResults $qboMaxLimit ");
-				if($vendors && !empty($vendors)){
-					$qrv_val_str = '';
+
+				// false is a failed request; an empty array is a page that genuinely holds nothing.
+				// The old truthiness test treated the two the same. Refs #466
+				if($vendors === false){
+					return $this->set_refresh_failure('vendors',$VendorService);
+				}
+
+				if(!empty($vendors)){
 					foreach($vendors as $Vendor){
 						//$this->_p($Vendor);
 						$vendor_id = $this->qbo_clear_braces($Vendor->getId());
@@ -18062,19 +21097,45 @@ jQuery(document).ready(function($) {
 						$save_data = array_map(array($this, 'htmlspecialchars_decode_c'), $save_data);
 						$save_data = array_map(array($this, 'html_entity_decode_c'), $save_data);
 
-						$qrv_val_str.=$wpdb->prepare("(%s,%s,%s,%s,%s,%d,%s,%s),",$save_data['first'],$save_data['middle'],$save_data['last'],$save_data['company'],$save_data['dname'],$save_data['qbo_vendorid'],$save_data['email'],$save_data['pocname']);
+						$qrv_val_rows[] = $wpdb->prepare("(%s,%s,%s,%s,%s,%d,%s,%s)",$save_data['first'],$save_data['middle'],$save_data['last'],$save_data['company'],$save_data['dname'],$save_data['qbo_vendorid'],$save_data['email'],$save_data['pocname']);
+						if(empty($qrv_columns)){
+							$qrv_columns = array_keys($save_data);
+						}
 						
 						$total_vendor_added++;
 
 					}
-					if($qrv_val_str!=''){
-						$qrv_val_str = substr($qrv_val_str,0,-1);
-						$qrv_insert_q = "INSERT INTO {$table} (".implode(", ", array_keys($save_data)).") VALUES {$qrv_val_str} ";
-						//echo $qrv_insert_q;
-						// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Bulk insert with sanitized QB data
-						$wpdb->query($qrv_insert_q);
+				}
+			}
+
+			// Safe to swap the contents in now: every page came back.
+			//if not truncate permission
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Hardcoded table name and condition for bulk delete
+			$wpdb->query("DELETE FROM `".$table."` WHERE `id` > 0 ");
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Hardcoded table name for bulk truncate
+			$wpdb->query("TRUNCATE TABLE `".$table."` ");
+
+			if(!empty($qrv_val_rows)){
+				// Chunked so a large company cannot outgrow max_allowed_packet in one statement.
+				foreach(array_chunk($qrv_val_rows,500) as $qrv_chunk){
+					$qrv_insert_q = "INSERT INTO {$table} (".implode(", ", $qrv_columns).") VALUES ".implode(",", $qrv_chunk)." ";
+					// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Bulk insert with sanitized QB data
+					$insert_result = $wpdb->query($qrv_insert_q);
+					// A chunk the database refuses (a 4-byte character in a utf8 table, a lock timeout)
+					// leaves the list short. Every chunk is still tried so the list is as full as it can
+					// be, but the mapping cleaners below must not run against it. Refs #466
+					if(false === $insert_result){
+						// Kept now: the next chunk's query clears $wpdb->last_error. Refs #466
+						if(!$qrv_insert_failed){
+							$qrv_insert_error = $wpdb->last_error;
+						}
+						$qrv_insert_failed = true;
 					}
 				}
+			}
+
+			if($qrv_insert_failed){
+				return $this->set_refresh_save_failure('vendors',$qrv_insert_error);
 			}
 			
 			if($total_vendor_added>0){
@@ -18095,22 +21156,39 @@ jQuery(document).ready(function($) {
 			$CustomerService = new QuickBooks_IPP_Service_Term();
 			$qboMaxLimit = $this->qbo_query_limit;
 			$totalCount = $CustomerService->query($Context, $realm, "SELECT COUNT(*)  FROM Customer");
+
+			// A failed query returns false, and (1000 >= false) is true, so a count lost to a
+			// timeout used to cap the rebuild at a single page of 1000. Refs #466
+			if($totalCount === false){
+				return $this->set_refresh_failure('customers',$CustomerService);
+			}
+
 			$batchCount =  ($qboMaxLimit >= $totalCount) ? 1 : ceil($totalCount / $qboMaxLimit);
 
-			$table = $wpdb->prefix.'mw_wc_qbo_sync_qbo_customers';
+			// esc_sql() because the name is interpolated into the DELETE, TRUNCATE and INSERT
+			// below; it is $wpdb->prefix plus a literal, so this is belt and braces. Refs #466
+			$table = esc_sql( $wpdb->prefix . 'mw_wc_qbo_sync_qbo_customers' );
 
-			//if not truncate permission
-			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Hardcoded table name and condition for bulk delete
-			$wpdb->query("DELETE FROM `".$table."` WHERE `id` > 0 ");
-			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Hardcoded table name for bulk truncate
-			$wpdb->query("TRUNCATE TABLE `".$table."` ");
 
+			// Every page is read before the table is touched. This routine empties the table and
+			// clear_customer_invalid_mappings() then deletes every mapping whose row is missing
+			// from it, so a page lost to a timeout used to take the mappings with it. Refs #466
+			$qrc_val_rows = array();
+			$qrc_columns = array();
+			$qrc_insert_failed = false;
+			$qrc_insert_error = '';
 			$total_customer_added = 0;
 			for ($i=0; $i<$batchCount; $i++) {
 				$startPos = $i*$qboMaxLimit;
 				$customers = $CustomerService->query($Context, $realm, "SELECT * FROM Customer STARTPOSITION $startPos MaxResults $qboMaxLimit ");
-				if($customers && !empty($customers)){
-					$qrc_val_str = '';
+
+				// false is a failed request; an empty array is a page that genuinely holds nothing.
+				// The old truthiness test treated the two the same. Refs #466
+				if($customers === false){
+					return $this->set_refresh_failure('customers',$CustomerService);
+				}
+
+				if(!empty($customers)){
 					foreach($customers as $Customer){
 						//$this->_p($Customer);
 						$customer_id = $this->qbo_clear_braces($Customer->getId());
@@ -18154,26 +21232,56 @@ jQuery(document).ready(function($) {
 
 						//$qrc_val_str.="('".$save_data['first']."','".$save_data['middle']."','".$save_data['last']."','".$save_data['company']."','".$save_data['dname']."',".$save_data['qbo_customerid'].",'".$save_data['email']."'),";
 
-						$qrc_val_str.=$wpdb->prepare("(%s,%s,%s,%s,%s,%d,%s),",$save_data['first'],$save_data['middle'],$save_data['last'],$save_data['company'],$save_data['dname'],$save_data['qbo_customerid'],$save_data['email']);
+						$qrc_val_rows[] = $wpdb->prepare("(%s,%s,%s,%s,%s,%d,%s)",$save_data['first'],$save_data['middle'],$save_data['last'],$save_data['company'],$save_data['dname'],$save_data['qbo_customerid'],$save_data['email']);
+						if(empty($qrc_columns)){
+							$qrc_columns = array_keys($save_data);
+						}
 
 						//$wpdb->insert($table, $save_data);
 						$total_customer_added++;
 
 					}
-					if($qrc_val_str!=''){
-						$qrc_val_str = substr($qrc_val_str,0,-1);
-						$qrc_insert_q = "INSERT INTO {$table} (".implode(", ", array_keys($save_data)).") VALUES {$qrc_val_str} ";
-						//echo $qrc_insert_q;
-						// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Bulk insert with sanitized QB data
-						$wpdb->query($qrc_insert_q);
+				}
+			}
+
+			// Safe to swap the contents in now: every page came back.
+			//if not truncate permission
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Hardcoded table name and condition for bulk delete
+			$wpdb->query("DELETE FROM `".$table."` WHERE `id` > 0 ");
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Hardcoded table name for bulk truncate
+			$wpdb->query("TRUNCATE TABLE `".$table."` ");
+
+			if(!empty($qrc_val_rows)){
+				// Chunked so a large company cannot outgrow max_allowed_packet in one statement.
+				foreach(array_chunk($qrc_val_rows,500) as $qrc_chunk){
+					$qrc_insert_q = "INSERT INTO {$table} (".implode(", ", $qrc_columns).") VALUES ".implode(",", $qrc_chunk)." ";
+					// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Bulk insert with sanitized QB data
+					$insert_result = $wpdb->query($qrc_insert_q);
+					// A chunk the database refuses (a 4-byte character in a utf8 table, a lock timeout)
+					// leaves the list short. Every chunk is still tried so the list is as full as it can
+					// be, but the mapping cleaners below must not run against it. Refs #466
+					if(false === $insert_result){
+						// Kept now: the next chunk's query clears $wpdb->last_error. Refs #466
+						if(!$qrc_insert_failed){
+							$qrc_insert_error = $wpdb->last_error;
+						}
+						$qrc_insert_failed = true;
 					}
 				}
+			}
+
+			if($qrc_insert_failed){
+				return $this->set_refresh_save_failure('customers',$qrc_insert_error);
 			}
 			
 			if($total_customer_added>0){
 				$this->clear_customer_invalid_mappings();
 			}
-			
+
+			if($total_customer_added > 2000 && $this->get_option('mw_wc_qbo_sync_select2_ajax') !== 'true'){
+				update_option('mw_wc_qbo_sync_select2_ajax', 'true');
+			}
+
 			return $total_customer_added;
 		}
 	}
@@ -18195,15 +21303,26 @@ jQuery(document).ready(function($) {
 			
 			$totalCount = $ItemService->query($Context, $realm, "SELECT COUNT(*) FROM Item");
 			
+
+			// A failed query returns false, and (1000 >= false) is true, so a count lost to a
+			// timeout used to cap the rebuild at a single page of 1000. Refs #466
+			if($totalCount === false){
+				return $this->set_refresh_failure('products',$ItemService);
+			}
+
 			$batchCount =  ($qboMaxLimit >= $totalCount) ? 1 : ceil($totalCount / $qboMaxLimit);
 
-			$table = $wpdb->prefix.'mw_wc_qbo_sync_qbo_items';
+			// esc_sql() because the name is interpolated into the DELETE, TRUNCATE and INSERT
+			// below; it is $wpdb->prefix plus a literal, so this is belt and braces. Refs #466
+			$table = esc_sql( $wpdb->prefix . 'mw_wc_qbo_sync_qbo_items' );
 			
-			//if not truncate permission
-			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Hardcoded table name and condition for bulk delete
-			$wpdb->query("DELETE FROM `".$table."` WHERE `id` > 0 ");
-			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Hardcoded table name for bulk truncate
-			$wpdb->query("TRUNCATE TABLE `".$table."` ");
+			// Every page is read before the table is touched. This routine empties the table and
+			// clear_product_invalid_mappings() then deletes every mapping whose row is missing
+			// from it, so a page lost to a timeout used to take the mappings with it. Refs #466
+			$qrp_val_rows = array();
+			$qrp_columns = array();
+			$qrp_insert_failed = false;
+			$qrp_insert_error = '';
 			$total_product_added = 0;
 			for ($i=0; $i<$batchCount; $i++) {
 				$startPos = $i*$qboMaxLimit;
@@ -18213,8 +21332,14 @@ jQuery(document).ready(function($) {
 				
 				$items = $ItemService->query($Context, $realm, "SELECT * FROM Item ORDER BY Name ASC STARTPOSITION $startPos MaxResults $qboMaxLimit ");
 				
-				if($items && !empty($items)){
-					$qrp_val_str = '';
+
+				// false is a failed request; an empty array is a page that genuinely holds nothing.
+				// The old truthiness test treated the two the same. Refs #466
+				if($items === false){
+					return $this->set_refresh_failure('products',$ItemService);
+				}
+
+				if(!empty($items)){
 					foreach($items as $Item){
 						if($up_check_disabled || $Item->countUnitPrice()){
 							//$this->_p($Item);
@@ -18248,26 +21373,59 @@ jQuery(document).ready(function($) {
 							*/
 							//$qrp_val_str.="('".$save_data['name']."','".$save_data['sku']."','".$save_data['product_type']."',".$save_data['itemid']."),";
 
-							$qrp_val_str.=$wpdb->prepare("(%s,%s,%s,%d),",$save_data['name'],$save_data['sku'],$save_data['product_type'],$save_data['itemid']);
+							$qrp_val_rows[] = $wpdb->prepare("(%s,%s,%s,%d)",$save_data['name'],$save_data['sku'],$save_data['product_type'],$save_data['itemid']);
+
+							// The column list comes from the first row built, so it always matches the
+							// values above. The mpn column is left out and keeps its empty default. Refs #466
+							if(empty($qrp_columns)){
+								$qrp_columns = array_keys($save_data);
+							}
 							//$wpdb->insert($table, $save_data);
 							$total_product_added++;
 						}
 					}
-					if($qrp_val_str!=''){
-						$qrp_val_str = substr($qrp_val_str,0,-1);
-						$qrp_insert_q = "INSERT INTO {$table} (".implode(", ", array_keys($save_data)).") VALUES {$qrp_val_str} ";
-						//echo $qrp_insert_q;
-						// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Bulk insert with sanitized QB data
-						$wpdb->query($qrp_insert_q);
+				}
+			}
+
+			// Safe to swap the contents in now: every page came back.
+			//if not truncate permission
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Hardcoded table name and condition for bulk delete
+			$wpdb->query("DELETE FROM `".$table."` WHERE `id` > 0 ");
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Hardcoded table name for bulk truncate
+			$wpdb->query("TRUNCATE TABLE `".$table."` ");
+
+			if(!empty($qrp_val_rows)){
+				// Chunked so a large company cannot outgrow max_allowed_packet in one statement.
+				foreach(array_chunk($qrp_val_rows,500) as $qrp_chunk){
+					$qrp_insert_q = "INSERT INTO {$table} (".implode(", ", $qrp_columns).") VALUES ".implode(",", $qrp_chunk)." ";
+					// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Bulk insert with sanitized QB data
+					$insert_result = $wpdb->query($qrp_insert_q);
+					// A chunk the database refuses (a 4-byte character in a utf8 table, a lock timeout)
+					// leaves the list short. Every chunk is still tried so the list is as full as it can
+					// be, but the mapping cleaners below must not run against it. Refs #466
+					if(false === $insert_result){
+						// Kept now: the next chunk's query clears $wpdb->last_error. Refs #466
+						if(!$qrp_insert_failed){
+							$qrp_insert_error = $wpdb->last_error;
+						}
+						$qrp_insert_failed = true;
 					}
 				}
+			}
+
+			if($qrp_insert_failed){
+				return $this->set_refresh_save_failure('products',$qrp_insert_error);
 			}
 			
 			if($total_product_added>0){
 				$this->clear_product_invalid_mappings();
 				$this->clear_variation_invalid_mappings();
 			}
-			
+
+			if($total_product_added > 2000 && $this->get_option('mw_wc_qbo_sync_select2_ajax') !== 'true'){
+				update_option('mw_wc_qbo_sync_select2_ajax', 'true');
+			}
+
 			return $total_product_added;
 		}
 	}
@@ -18507,14 +21665,14 @@ jQuery(document).ready(function($) {
 		$tax_mapped = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}mw_wc_qbo_sync_tax_map WHERE `qbo_tax_code` !='' ");
 		$items['tax_mapped'] = $tax_mapped;
 
-		//from log table
-		$customer_synced = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}mw_wc_qbo_sync_log WHERE `log_type` = 'Customer' AND `success` = 1 "); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		// Count recognized QBO records from lookup tables (populated by quick refresh)
+		$customer_synced = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}mw_wc_qbo_sync_qbo_customers"); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		$items['customer_synced'] = $customer_synced;
 
 		$order_synced = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}mw_wc_qbo_sync_log WHERE `log_type` = 'Invoice' AND `success` = 1 "); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		$items['order_synced'] = $order_synced;
 
-		$product_synced = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}mw_wc_qbo_sync_log WHERE `log_type` = 'Product' AND `success` = 1 "); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$product_synced = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}mw_wc_qbo_sync_qbo_items"); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		$items['product_synced'] = $product_synced;
 
 		$error = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}mw_wc_qbo_sync_log WHERE `success` = 0 "); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
@@ -18554,9 +21712,14 @@ jQuery(document).ready(function($) {
 		global $wpdb;
 		$to = '';
 
-		$w_admin_id = (int) $this->get_option('mw_wc_qbo_sync_admin_email');
-		if($w_admin_id){
-			$to = (string) $this->get_admin_email_by_id($w_admin_id);
+		# The setting holds a WordPress user ID now, but installs that predate that change
+		# still hold an email address. Casting straight to int turned those into 0, so the
+		# daily log email silently stopped sending for them. Accept both. Refs #419
+		$w_admin_opt = $this->get_option('mw_wc_qbo_sync_admin_email');
+		if(is_numeric($w_admin_opt) && (int) $w_admin_opt > 0){
+			$to = (string) $this->get_admin_email_by_id((int) $w_admin_opt);
+		}elseif(is_string($w_admin_opt) && is_email($w_admin_opt)){
+			$to = sanitize_email($w_admin_opt);
 		}
 
 		if($to==''){return false;}
@@ -18618,7 +21781,8 @@ jQuery(document).ready(function($) {
 		if(!empty($_SERVER['HTTP_X_FORWARDED_PROTO'])){
 			 return sanitize_text_field($_SERVER['HTTP_X_FORWARDED_PROTO']);
 		}
-		return (isset($_SERVER['HTTPS']) && !empty($_SERVER['HTTPS']) && sanitize_text_field($_SERVER['HTTPS'])!='OFF') ? "https" : "http";
+		// IIS sets HTTPS='off' (lowercase) on plain HTTP, so compare case-insensitively.
+		return (isset($_SERVER['HTTPS']) && !empty($_SERVER['HTTPS']) && strtolower(sanitize_text_field($_SERVER['HTTPS']))!='off') ? "https" : "http";
 	}
 
 	public function get_sync_window_url(){
@@ -18716,20 +21880,28 @@ jQuery(document).ready(function($) {
 	}
 	
 	/**/
-	public function get_wc_fee_product_class_ref($qbo_product_id){
+	public function get_wc_fee_product_class_ref($qbo_product_id, $dfn = ''){
 		$fp_cr = '';
 		if(!empty($qbo_product_id)){
 			if($this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
 				if(!empty($this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_class'))){
 					$fp_cr = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_class');
 				}
-				
+
 				##
 				if($this->option_checked('mw_wc_qbo_sync_compt_np_oli_fee_sync')){
 					if(!empty($this->get_option('mw_wc_qbo_sync_compt_np_oli_fee_qb_class'))){
 						$fp_cr = $this->get_option('mw_wc_qbo_sync_compt_np_oli_fee_qb_class');
 					}
-				}				
+				}
+
+				// Map > Rules: prefer fee-rule class when no default is set.
+				if (empty($fp_cr) && !empty($dfn)) {
+					$_rule_result = $this->apply_rules_to_fee((string) $dfn);
+					if (!empty($_rule_result['class_id'])) {
+						$fp_cr = (string) $_rule_result['class_id'];
+					}
+				}
 			}
 		}
 		return $fp_cr;
@@ -18829,7 +22001,15 @@ jQuery(document).ready(function($) {
 		if(!$fee_qp && $isdf){
 			$fee_qp = (int) $this->get_option('mw_wc_qbo_sync_compt_gf_qbo_item');
 		}
-		
+
+		// Map > Rules: fee match by display name (only when no specific compatibility-plugin mapping hit and no compt default).
+		if (!$fee_qp && !empty($dfn)) {
+			$_rule_result = $this->apply_rules_to_fee((string) $dfn);
+			if ((int) $_rule_result['itemid'] > 0) {
+				$fee_qp = (int) $_rule_result['itemid'];
+			}
+		}
+
 		if(!$fee_qp){
 			$fee_qp = (int) $this->get_option('mw_wc_qbo_sync_default_qbo_item');
 		}
@@ -19300,6 +22480,77 @@ jQuery(document).ready(function($) {
 		return '';
 	}
 
+	/**
+	 * Attempt a targeted QBO API refresh for a stale item ID.
+	 *
+	 * 1. Query QBO by the original (stale) ID. If still present, update local cache and return.
+	 * 2. If not found by ID, search by product name — catches the "merged item" case where
+	 *    the QBO item was merged into a new ID. If found, update cache + re-map product pairs.
+	 *
+	 * Returns array( 'itemid' => int, 'product_type' => string ) on success, null on failure.
+	 *
+	 * @param int    $stale_qbo_id
+	 * @param int    $wc_product_id
+	 * @param int    $wc_variation_id
+	 * @param string $item_name
+	 * @return array|null
+	 */
+	private function attempt_stale_item_refresh( $stale_qbo_id, $wc_product_id, $wc_variation_id, $item_name ) {
+		if ( $stale_qbo_id <= 0 || ! $this->is_connected() ) {
+			return null;
+		}
+
+		$Context     = $this->Context;
+		$realm       = $this->realm;
+		$ItemService = new QuickBooks_IPP_Service_Item();
+
+		// Step 1: look up by original ID (covers local-cache-eviction case).
+		$items = $ItemService->query( $Context, $realm, "SELECT Id, Name, Sku, Type FROM Item WHERE Id = '{$stale_qbo_id}'" );
+		if ( $items && ! empty( $items ) ) {
+			$item   = $items[0];
+			$new_id = (int) $this->qbo_clear_braces( $item->getId() );
+			if ( $new_id > 0 ) {
+				$this->save_qbo_item_local( $new_id, (string) $item->getName(), (string) $item->getSku(), (string) $item->getType() );
+				return array( 'itemid' => $new_id, 'product_type' => (string) $item->getType() );
+			}
+		}
+
+		// Step 2: not found by ID — search by name to locate a merged replacement.
+		if ( ! empty( $item_name ) ) {
+			global $wpdb;
+			$escaped       = str_replace( "'", "\\'", $item_name );
+			$items_by_name = $ItemService->query( $Context, $realm, "SELECT Id, Name, Sku, Type FROM Item WHERE Name = '{$escaped}' AND Active = true" );
+			if ( $items_by_name && ! empty( $items_by_name ) ) {
+				$item   = $items_by_name[0];
+				$new_id = (int) $this->qbo_clear_braces( $item->getId() );
+				if ( $new_id > 0 ) {
+					$this->save_qbo_item_local( $new_id, (string) $item->getName(), (string) $item->getSku(), (string) $item->getType() );
+					// Re-map the WC product/variation to the new QBO ID.
+					if ( $wc_variation_id > 0 ) {
+						$wpdb->update(
+							$wpdb->prefix . 'mw_wc_qbo_sync_variation_pairs',
+							array( 'quickbook_product_id' => $new_id ),
+							array( 'wc_variation_id'      => $wc_variation_id ),
+							array( '%d' ),
+							array( '%d' )
+						);
+					} elseif ( $wc_product_id > 0 ) {
+						$wpdb->update(
+							$wpdb->prefix . 'mw_wc_qbo_sync_product_pairs',
+							array( 'quickbook_product_id' => $new_id ),
+							array( 'wc_product_id'        => $wc_product_id ),
+							array( '%d' ),
+							array( '%d' )
+						);
+					}
+					return array( 'itemid' => $new_id, 'product_type' => (string) $item->getType() );
+				}
+			}
+		}
+
+		return null; // Genuinely deleted — caller will fall through to default product.
+	}
+
 	//26-05-2017
 	public function get_qbo_group_product_details($p_id){
 		$return = array();
@@ -19587,11 +22838,10 @@ jQuery(document).ready(function($) {
 			$is_sandbox_con = ($this->get_option('mw_wc_qbo_sync_sandbox_mode')=='yes')?true:false;
 			$qbo_url = ($is_sandbox_con)?'https://sandbox.qbo.intuit.com/app/':'https://qbo.intuit.com/app/';
 
+			$is_import_row = strpos($data['log_title'],'Webhook')!==false || strpos($data['log_title'],'Import')!==false;
+
 			if(in_array($data['log_type'],$qb_view_items) && $data['success']==1){
-				$chk_extra_options = true;
-				if(strpos($data['log_title'],'Webhook')!==false || strpos($data['log_title'],'Import')!==false){
-					$chk_extra_options = false;
-				}
+				$chk_extra_options = !$is_import_row;
 
 				if(strpos($data['details'],'ID is #')!==false && $chk_extra_options){
 					$qbo_id_arr = explode('ID is #', $data['details']);
@@ -19639,11 +22889,156 @@ jQuery(document).ready(function($) {
 				}
 			}
 
+			// For Invoice/Payment error rows, look up the QB transaction ID from order meta so
+			// the user can navigate to the QB object that caused the error (e.g. an update failure).
+			if($qb_view_link==='' && $data['success']==0 && !$is_import_row
+				&& in_array($data['log_type'], array('Invoice','Payment'), true)){
+				$wc_id = 0;
+				if(preg_match('/#(\d+)/', (string) $data['log_title'], $m)){
+					$wc_id = (int) $m[1];
+				}
+				if($wc_id > 0){
+					$qbo_txn_id = (int) trim((string) $this->get_order_meta_hpos($wc_id,'_mw_qbo_sync_qbo_inv_id',true));
+					if($qbo_txn_id > 0){
+						if($data['log_type']==='Invoice'){
+							// Determine if this order was synced as a SalesReceipt or Invoice.
+							$ord_details = $this->get_order_meta_hpos($wc_id,'_mw_qbo_sync_ord_details',true);
+							$ord_details = is_array($ord_details) ? $ord_details : maybe_unserialize($ord_details);
+							$sync_as = is_array($ord_details) ? ($ord_details['sync_as'] ?? '') : '';
+							if($sync_as==='SalesReceipt'){
+								$qb_view_link = $qbo_url.'salesreceipt?txnId='.$qbo_txn_id;
+							}else{
+								$qb_view_link = $qbo_url.'invoice?txnId='.$qbo_txn_id;
+							}
+						} else {
+							$qb_view_link = $qbo_url.'recvpayment?txnId='.$qbo_txn_id;
+						}
+					}
+				}
+			}
+
 			if($qb_view_link!=''){
-				$qb_view_link = '<a target="_blank" class="lg_qb_view" href="'.$qb_view_link.'" title="View in QuickBooks Online">i</a>';
+				$qb_view_link = '<a target="_blank" class="lg_qb_view mqls-qb mqls-logo" href="'.$qb_view_link.'" title="View in QuickBooks Online"><img src="'.esc_url( plugins_url('myworks-woo-sync-for-quickbooks-online/admin/image/quickbooks-logo.svg') ).'" alt="View in QuickBooks Online" /></a>';
 			}
 		}
 		return $qb_view_link;
+	}
+
+	/**
+	 * Resolve the WooCommerce view target + retry info for a log row (issue #362).
+	 *
+	 * Parses the WooCommerce id from the log text, then VALIDATES it against a real
+	 * object before exposing any action, so an icon is never wrong-targeted or broken.
+	 * WooCommerce links are built with core methods, so they work in BOTH HPOS and
+	 * legacy (non-HPOS) modes. Import/webhook/pull rows are skipped (their first "#id"
+	 * is the QuickBooks id, not WooCommerce).
+	 *
+	 * @param array $data A single mw_wc_qbo_sync_log row.
+	 * @return array { is_error, wc_view_url, wc_view_label, retry_item_type, retry_id }
+	 */
+	public function get_log_action_data($data){
+		$out = array(
+			'is_error'        => false,
+			'wc_view_url'     => '',
+			'wc_view_label'   => '',
+			'retry_item_type' => '',
+			'retry_id'        => 0,
+		);
+		if(!is_array($data) || empty($data)){
+			return $out;
+		}
+
+		$log_type = isset($data['log_type'])  ? (string) $data['log_type']  : '';
+		$title    = isset($data['log_title']) ? (string) $data['log_title'] : '';
+		$details  = isset($data['details'])   ? (string) $data['details']   : '';
+		$out['is_error'] = (isset($data['success']) && (int) $data['success'] === 0);
+
+		// Only push/export rows expose the WooCommerce id first. Skip import/webhook/pull
+		// rows, where the leading "#id" is the QuickBooks id.
+		$is_import = $this->start_with($title,'Import')
+			|| stripos($title,'Webhook') !== false
+			|| stripos($details,'has been imported') !== false;
+		if($is_import){
+			// Import Payment Error where the status update failed after a WC order was already matched:
+			// the WC order DB id is embedded in details as [wc_id:NNNN] at log-write time.
+			if($out['is_error'] && $log_type === 'Payment'
+				&& preg_match('/\[wc_id:(\d+)\]/', $details, $dm)){
+				$wc_id = (int) $dm[1];
+				$order = wc_get_order($wc_id);
+				if($order && is_a($order,'WC_Order')){
+					$out['wc_view_url']   = $order->get_edit_order_url();
+					$out['wc_view_label'] = 'WooCommerce Order';
+				}
+			}
+			return $out;
+		}
+
+		// Parse the WooCommerce id from the TITLE only (first "#<digits>"). Every push log title
+		// carries the WooCommerce id first (e.g. "Export Order #123", "Export Product #45",
+		// "Export Refund #7 Order #123"). The details field's trailing "#id" is the QuickBooks id,
+		// so we never read from it. Titles without a numeric id (e.g. "Export Customer/Guest", or a
+		// non-numeric custom order number like #ORD-7) yield no id and the row simply gets no action.
+		$wc_id = 0;
+		if(preg_match('/#(\d+)/', $title, $m)){
+			$wc_id = (int) $m[1];
+		}
+		if(!$wc_id){
+			return $out;
+		}
+
+		switch($log_type){
+			case 'Customer':
+				if(get_user_by('id',$wc_id)){
+					$out['wc_view_url']     = get_edit_user_link($wc_id);
+					$out['wc_view_label']   = 'WooCommerce Customer';
+					$out['retry_item_type'] = 'customer';
+					$out['retry_id']        = $wc_id;
+				}
+				break;
+
+			case 'Product':
+				$p = get_post($wc_id);
+				if($p && in_array($p->post_type, array('product','product_variation'), true)){
+					$out['wc_view_url']     = get_edit_post_link($wc_id, '');
+					$out['wc_view_label']   = 'WooCommerce Product';
+					$out['retry_item_type'] = ($p->post_type === 'product_variation') ? 'variation' : 'product';
+					$out['retry_id']        = $wc_id;
+				}
+				break;
+
+			case 'Invoice': // WooCommerce order
+				$order = wc_get_order($wc_id);
+				if($order && is_a($order,'WC_Order')){
+					$out['wc_view_url']     = $order->get_edit_order_url(); // HPOS + legacy safe
+					$out['wc_view_label']   = 'WooCommerce Order';
+					$out['retry_item_type'] = 'invoice';
+					$out['retry_id']        = $wc_id;
+				}
+				break;
+
+			case 'Refund':
+				$refund = wc_get_order($wc_id);
+				if($refund){
+					$parent = $refund->get_parent_id() ? wc_get_order($refund->get_parent_id()) : false;
+					if($parent && is_a($parent,'WC_Order')){
+						$out['wc_view_url']   = $parent->get_edit_order_url();
+						$out['wc_view_label'] = 'WooCommerce Order';
+					}
+				}
+				break; // no retry: refund retry path is not safely reusable here
+
+			case 'Payment':
+				// Note #4: payment logs reference the order; view the order. No retry
+				// (sync-window payment branch keys off the payment meta id, not the order id).
+				$order = wc_get_order($wc_id);
+				if($order && is_a($order,'WC_Order')){
+					$out['wc_view_url']   = $order->get_edit_order_url();
+					$out['wc_view_label'] = 'WooCommerce Order';
+				}
+				break;
+		}
+
+		return $out;
 	}
 
 	public function get_push_qbo_view_href($type,$qbo_id){
@@ -19754,9 +23149,14 @@ jQuery(document).ready(function($) {
 		return array(
 			'name' => 'Name',
 			'sku' => 'SKU',
+			'mpn' => 'MPN',
 		);
 	}
 	
+	// No MPN here. QuickBooks Online has no manufacturer part number field, so the cached
+	// mpn column is always empty and matching on it could only ever find nothing. A merchant
+	// who keeps part numbers in QuickBooks puts them in the SKU field, which is already an
+	// option, and Settings > Product decides which WooCommerce field feeds it. Refs #464
 	public function get_n_pam_qf_list(){
 		return array(
 			'name' => 'Name',
@@ -19768,9 +23168,11 @@ jQuery(document).ready(function($) {
 		return array(
 			'name' => 'Name',
 			'sku' => 'SKU',
+			'mpn' => 'MPN',
 		);
 	}
 	
+	// No MPN, for the reason given on get_n_pam_qf_list(). Refs #464
 	public function get_n_vam_qf_list(){
 		return array(
 			'name' => 'Name',
@@ -20107,8 +23509,9 @@ jQuery(document).ready(function($) {
 	public function get_order_base_currency_total_from_order_id($order_id){
 		$o_tot = 0;
 		$order_id = (int) $order_id;
-		if($order_id>0){
-			$od = $this->get_wc_order_details_from_order($order_id,get_post($order_id));
+		$order = $this->is_hpos_enabled() ? wc_get_order($order_id) : get_post($order_id);
+		if($order && $order_id>0){
+			$od = $this->get_wc_order_details_from_order($order_id,$order);
 			if(is_array($od) && !empty($od)){
 				if(isset($od['qbo_inv_items']) && is_array($od['qbo_inv_items']) && !empty($od['qbo_inv_items'])){
 					foreach($od['qbo_inv_items'] as $oi){
@@ -20508,28 +23911,39 @@ jQuery(document).ready(function($) {
 		return $_cart_discount;
 	}
 	
+	# Custom WooCommerce order number is enabled via the new Settings > Order toggle
+	# OR the legacy Compatibility toggle (backward compatible, no migration). Refs #83
+	public function is_wc_custom_order_number_enabled(){
+		return ($this->option_checked('mw_wc_qbo_sync_use_wc_custom_order_number') || $this->option_checked('mw_wc_qbo_sync_compt_p_wsnop'));
+	}
+
 	/**/
 	public function get_woo_ord_number_key_field(){
 		$onk_f = '';
-		if($this->option_checked('mw_wc_qbo_sync_compt_p_wsnop')){
+		if($this->is_wc_custom_order_number_enabled()){
 			//woocommerce-sequential-order-numbers
-			if($this->is_plugin_active('woocommerce-sequential-order-numbers-pro','',true)){					
+			if($this->is_plugin_active('woocommerce-sequential-order-numbers-pro','',true)){
 				$onk_f = '_order_number_formatted';
-			}				
-			
+			}
+
 			if($this->is_only_plugin_active('woocommerce-sequential-order-numbers')){
 				$onk_f = '_order_number';
 			}
-			
+
+			//Sequential Order Number for WooCommerce by WebToffee
+			if(empty($onk_f) && ($this->is_plugin_active('wt-woocommerce-sequential-order-numbers') || $this->is_plugin_active('wt-advanced-order-number'))){
+				$onk_f = '_order_number';
+			}
+
 			if($this->is_plugin_active('custom-order-numbers-for-woocommerce')){
 				$onk_f = '_alg_wc_custom_order_number';
 			}
-			
+
 			if(empty($onk_f) && !empty($this->get_option('mw_wc_qbo_sync_compt_p_wconmkn'))){
 				$onk_f = $this->get_option('mw_wc_qbo_sync_compt_p_wconmkn');
 			}
 		}
-		
+
 		return $onk_f;
 	}
 	
@@ -20599,9 +24013,11 @@ jQuery(document).ready(function($) {
 			if($this->get_option('mw_wc_qbo_sync_order_qbo_sync_as') == 'Per Gateway'){
 				$_payment_method = $this->get_order_meta_hpos($order_id,'_payment_method',true);
 				$_order_currency = $this->get_order_meta_hpos($order_id,'_order_currency',true);
-				
-				if(!empty($_payment_method) && !empty($_order_currency)){
-					$pm_map_data = $this->get_mapped_payment_method_data($_payment_method,$_order_currency);
+
+				# The payment method may legitimately be empty (POS/manual orders) - the "Other" row
+				# decides what those sync as, so only the currency is required here. Refs Xero#78
+				if(!empty($_order_currency)){
+					$pm_map_data = $this->get_pm_map_data_with_other_fallback($_payment_method,$_order_currency);
 					$order_sync_as = $this->get_array_isset($pm_map_data,'order_sync_as','',true);
 					if(!empty($order_sync_as) && isset($qost_arr[$order_sync_as])){
 						$q_osa = $order_sync_as;
@@ -20725,12 +24141,27 @@ jQuery(document).ready(function($) {
 			$ItemService = new QuickBooks_IPP_Service_Item();
 			$qboMaxLimit = $this->qbo_query_limit;
 			$totalCount = $ItemService->query($Context, $realm, "SELECT COUNT(*)  FROM Item WHERE Type = 'Inventory' ");
+
+			// A failed query returns false, and (1000 >= false) is true, so a count lost to a timeout
+			// used to scan only the first 1000 items and leave the rest untouched, silently. Refs #466
+			if($totalCount === false){
+				$this->save_log('Inventory Pull Failed','QuickBooks did not answer when asked how many inventory items there are, so no stock levels were read this run. The next run will try again.','Inventory',0);
+				return false;
+			}
 			$batchCount =  ($qboMaxLimit >= $totalCount) ? 1 : ceil($totalCount / $qboMaxLimit);
 			
 			for ($i=0; $i<$batchCount; $i++) {
 				$startPos = $i*$qboMaxLimit;
 				$items = $ItemService->query($Context, $realm, "SELECT Id, Name, QtyOnHand FROM Item WHERE Type = 'Inventory' STARTPOSITION $startPos MaxResults $qboMaxLimit ");
-				if($items && !empty($items)){
+
+				// false is a failed request; an empty page is a real answer. This used to be skipped in
+				// silence, so a timeout part way through looked like a completed run. Refs #466
+				if($items === false){
+					$this->save_log('Inventory Pull Incomplete','QuickBooks stopped answering after '.$startPos.' inventory items, so the rest were not updated this run. Stock already written to WooCommerce is correct. The next run starts again from the first item, so if this keeps stopping at the same point, the items after it are not being updated.','Inventory',0);
+					return false;
+				}
+
+				if(!empty($items)){
 					foreach($items as $Item){
 						$item_id = $this->qbo_clear_braces($Item->getId());
 						$Name = $Item->getName();
@@ -20751,13 +24182,28 @@ jQuery(document).ready(function($) {
 			$ItemService = new QuickBooks_IPP_Service_Item();
 			$qboMaxLimit = $this->qbo_query_limit;
 			$totalCount = $ItemService->query($Context, $realm, "SELECT COUNT(*)  FROM Item WHERE Type IN ('Inventory','Service','NonInventory') ");//,'Group'
+
+			// A failed query returns false, and (1000 >= false) is true, so a count lost to a timeout
+			// used to scan only the first 1000 items and leave the rest untouched, silently. Refs #466
+			if($totalCount === false){
+				$this->save_log('Product Pull Failed','QuickBooks did not answer when asked how many products there are, so no prices were read this run. The next run will try again.','Product',0);
+				return false;
+			}
 			$batchCount =  ($qboMaxLimit >= $totalCount) ? 1 : ceil($totalCount / $qboMaxLimit);
 			
 			$qdf = ($this->get_option('mw_wc_qbo_sync_product_pull_wpn_field') == 'Description')?', Description':'';
 			for ($i=0; $i<$batchCount; $i++) {
 				$startPos = $i*$qboMaxLimit;
 				$items = $ItemService->query($Context, $realm, "SELECT Id, Name, Type, Sku, UnitPrice {$qdf} FROM Item WHERE Type IN ('Inventory','Service','NonInventory') STARTPOSITION $startPos MaxResults $qboMaxLimit ");//,'Group'
-				if($items && !empty($items)){
+
+				// false is a failed request; an empty page is a real answer. This used to be skipped in
+				// silence, so a timeout part way through looked like a completed run. Refs #466
+				if($items === false){
+					$this->save_log('Product Pull Incomplete','QuickBooks stopped answering after '.$startPos.' products, so the rest were not updated this run. Prices already written to WooCommerce are correct. The next run starts again from the first product, so if this keeps stopping at the same point, the products after it are not being updated.','Product',0);
+					return false;
+				}
+
+				if(!empty($items)){
 					foreach($items as $Item){
 						$item_id = $this->qbo_clear_braces($Item->getId());
 						//$Name = $Item->getName();						
@@ -20773,10 +24219,22 @@ jQuery(document).ready(function($) {
 		$refund_id = 0;
 		$order_id = (int) $order_id;
 		if($order_id){
-			global $wpdb;			
-			$rf_data = $wpdb->get_row($wpdb->prepare("SELECT ID FROM `{$wpdb->posts}` WHERE `post_type` = 'shop_order_refund' AND `post_parent` = %d ORDER BY ID DESC LIMIT 0,1 ",$order_id));
-			if(is_object($rf_data) && !empty($rf_data)){
-				$refund_id = $rf_data->ID;
+			// wc_get_orders reads HPOS or posts, whichever is authoritative. The previous wp_posts
+			// query found nothing under HPOS with compatibility sync off, so a refunded order that
+			// was later cancelled had its QBO document voided on top of the refund receipt.
+			$rf_ids = wc_get_orders(
+				array(
+					'type'    => 'shop_order_refund',
+					'parent'  => $order_id,
+					'status'  => 'any', // The old query had no status filter; don't limit to wc_get_order_statuses().
+					'limit'   => 1,
+					'orderby' => 'ID',
+					'order'   => 'DESC',
+					'return'  => 'ids',
+				)
+			);
+			if ( is_array( $rf_ids ) && ! empty( $rf_ids ) ) {
+				$refund_id = (int) $rf_ids[0];
 			}
 		}
 		
@@ -21332,31 +24790,34 @@ jQuery(document).ready(function($) {
 	}
 	
 	function qbo_get_image_mime_type($image_path){
-		$mimes  = array(
-			IMAGETYPE_GIF => "image/gif",
-			IMAGETYPE_JPEG => "image/jpg",			
-			IMAGETYPE_PNG => "image/png",
-			IMAGETYPE_SWF => "image/swf",
-			IMAGETYPE_PSD => "image/psd",
-			IMAGETYPE_BMP => "image/bmp",
-			IMAGETYPE_TIFF_II => "image/tiff",
-			IMAGETYPE_TIFF_MM => "image/tiff",
-			IMAGETYPE_JPC => "image/jpc",
-			IMAGETYPE_JP2 => "image/jp2",
-			IMAGETYPE_JPX => "image/jpx",
-			IMAGETYPE_JB2 => "image/jb2",
-			IMAGETYPE_SWC => "image/swc",
-			IMAGETYPE_IFF => "image/iff",
-			IMAGETYPE_WBMP => "image/wbmp",
-			IMAGETYPE_XBM => "image/xbm",
-			IMAGETYPE_ICO => "image/ico");
+		$mimes = array(
+			IMAGETYPE_GIF      => "image/gif",
+			IMAGETYPE_JPEG     => "image/jpg",
+			IMAGETYPE_PNG      => "image/png",
+			IMAGETYPE_SWF      => "image/swf",
+			IMAGETYPE_PSD      => "image/psd",
+			IMAGETYPE_BMP      => "image/bmp",
+			IMAGETYPE_TIFF_II  => "image/tiff",
+			IMAGETYPE_TIFF_MM  => "image/tiff",
+			IMAGETYPE_JPC      => "image/jpc",
+			IMAGETYPE_JP2      => "image/jp2",
+			IMAGETYPE_JPX      => "image/jpx",
+			IMAGETYPE_JB2      => "image/jb2",
+			IMAGETYPE_IFF      => "image/iff",
+			IMAGETYPE_WBMP     => "image/wbmp",
+			IMAGETYPE_XBM      => "image/xbm",
+			IMAGETYPE_ICO      => "image/ico",
+		);
+		// IMAGETYPE_SWC was removed in PHP 8 — guard to avoid fatal on older constants.
+		if ( defined( 'IMAGETYPE_SWC' ) ) {
+			$mimes[ IMAGETYPE_SWC ] = "image/swc";
+		}
 
-		if (($image_type = exif_imagetype($image_path))	&& (array_key_exists($image_type ,$mimes))){
-			return $mimes[$image_type];
+		$image_type = @exif_imagetype( $image_path );
+		if ( $image_type && array_key_exists( $image_type, $mimes ) ) {
+			return $mimes[ $image_type ];
 		}
-		else{
-			return FALSE;
-		}
+		return false;
 	}	
 	
 	#New
@@ -21488,7 +24949,8 @@ jQuery(document).ready(function($) {
 		$_order_currency = $this->get_array_isset($invoice_data,'_order_currency','',true);
 		$_payment_method = $this->get_array_isset($invoice_data,'_payment_method','',true);
 
-		$payment_method_map_data  = $this->get_mapped_payment_method_data($_payment_method,$_order_currency);
+		# Empty/unmapped payment methods fall back to the "Other" mapping. Refs Xero#78
+		$payment_method_map_data  = $this->get_pm_map_data_with_other_fallback($_payment_method,$_order_currency);
 
 		$enable_payment = $this->get_array_isset($payment_method_map_data,'enable_payment',0,false);
 		if($enable_payment == 1){
@@ -21542,7 +25004,8 @@ jQuery(document).ready(function($) {
 				$_payment_method = $this->get_array_isset($payment_data,'_payment_method','',true);
 				$_payment_method_title = $this->get_array_isset($payment_data,'_payment_method_title','',true);
 
-				$pm_map_data = $this->get_mapped_payment_method_data($_payment_method,$_order_currency);
+				# Empty/unmapped payment methods fall back to the "Other" mapping. Refs Xero#78
+				$pm_map_data = $this->get_pm_map_data_with_other_fallback($_payment_method,$_order_currency);
 
 				$enable_payment = (int) $this->get_array_isset($pm_map_data,'enable_payment',0);
 
@@ -21713,22 +25176,36 @@ jQuery(document).ready(function($) {
 		if (isset($invoice_data['qbo_inv_items']) && is_array($invoice_data['qbo_inv_items'])) {
 			foreach ($invoice_data['qbo_inv_items'] as &$item) {
 				$line_item_monetary_fields = [
-					'UnitPrice',
 					'line_subtotal',
 					'line_subtotal_tax',
-					'line_total', 
+					'line_total',
 					'line_tax',
 					'cogs_value',
-					'UnitPrice_base_currency',
 					'line_subtotal_base_currency',
 					'line_subtotal_tax_base_currency',
 					'line_total_base_currency',
 					'line_tax_base_currency'
 				];
-				
+
+				// 4 places, not 2, for the same reason UnitPrice uses 4 below: these are
+				// components that get ADDED before they are sent, so rounding each one to a
+				// penny puts the error into the sum. A tax-inclusive line of GBP 13.95 at 20%
+				// splits into net 11.625 + tax 2.325; rounding both to 2 gives 11.63 + 2.33 =
+				// 13.96, and TaxInclusiveAmt reaches QuickBooks a penny high - any line whose
+				// net and tax both land on a half-penny rounds up twice. 4 places still strips
+				// the float noise this rounding exists to remove (23.250000000000004 -> 23.25,
+				// which is what #288 was for) while leaving genuine sub-penny precision alone.
+				// Refs #447, #288.
 				foreach ($line_item_monetary_fields as $field) {
 					if (isset($item[$field]) && is_numeric($item[$field])) {
-						$item[$field] = $this->round($item[$field], 2);
+						$item[$field] = $this->round($item[$field], 4);
+					}
+				}
+
+				// UnitPrice supports up to 4 decimal places in QBO API — preserves small unit prices (e.g. 0.0045)
+				foreach (['UnitPrice', 'UnitPrice_base_currency'] as $field) {
+					if (isset($item[$field]) && is_numeric($item[$field])) {
+						$item[$field] = $this->round($item[$field], 4);
 					}
 				}
 			}
@@ -21760,7 +25237,48 @@ jQuery(document).ready(function($) {
 		
 		return $invoice_data;
 	}
-	
+
+	/**
+	 * Encrypt sensitive data like API secrets
+	 *
+	 * @param string $value Value to encrypt
+	 * @return string Encrypted value
+	 */
+	/**
+	 * Force connection refresh to update license metadata fields
+	 *
+	 * Call this on plugin update to ensure new license fields are populated
+	 * (user_id, plan, billing_cycle, etc.)
+	 *
+	 * @since 3.0.4
+	 * @return bool Whether connection refresh was successful
+	 */
+	public function force_connection_refresh() {
+		// Check if license/access token exist
+		$license = $this->get_option('mw_wc_qbo_sync_license');
+		$access_token = $this->get_option('mw_wc_qbo_sync_access_token');
+
+		if (empty($license) || empty($access_token)) {
+			return false;
+		}
+
+		// Clear cached connection credentials to force fresh API call
+		delete_option('mw_wc_qbo_sync_conn_cred_local_key');
+
+		// Clear OAuth2 connection data cache if exists
+		if ($this->option_checked('mw_wc_qbo_sync_is_oauth2_qb_connection_fa')) {
+			delete_option('mw_wc_qbo_sync_oauth2_qbc_cn_d');
+		}
+
+		// Force credentials refresh by calling creds() with force remote flag
+		try {
+			$this->creds(true); // $f_remote = true forces remote fetch
+			return true;
+		} catch (Exception $e) {
+			return false;
+		}
+	}
+
 }
 /*Class End*/
 

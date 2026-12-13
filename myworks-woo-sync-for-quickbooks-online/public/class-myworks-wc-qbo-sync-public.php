@@ -166,6 +166,12 @@ class MyWorks_WC_QBO_Sync_Public {
 		}
 		
 		if ( array_key_exists( 'mw_qbo_sync_public_quick_refresh', $wp->query_vars ) ) {
+			// This URL runs a refresh and can show a manager-only error, so never cache it. Refs #466
+			nocache_headers();
+			// WordPress before 6.3 leaves no-store and private out for logged-in users.
+			if ( ! headers_sent() ) {
+				header( 'Cache-Control: no-store, no-cache, must-revalidate, max-age=0, private' );
+			}
 			require_once plugin_dir_path( __FILE__ ) . 'partials/myworks-wc-qbo-sync-public-quick-refresh.php';
 			exit();
 		}
@@ -188,24 +194,26 @@ class MyWorks_WC_QBO_Sync_Public {
 		if ( array_key_exists( 'mw_qbo_sync_public_get_user_invoice_pdf', $wp->query_vars ) ) {
 			#New
 			$ai_pdf = false;
-			$cuc_mwc = current_user_can('manage_woocommerce');
-			
-			$pdf_ref = isset($_SERVER['HTTP_REFERER'])?sanitize_url($_SERVER['HTTP_REFERER']):'';
-			$s_pdf_ref = (isset($_SESSION['mw_wc_qbo_sync_pdf_referer']))?sanitize_url($_SESSION['mw_wc_qbo_sync_pdf_referer']):'';
-			
-			if($cuc_mwc && strpos($pdf_ref, '/post.php?post=') !== false && strpos($pdf_ref, '&action=edit') !== false){
+
+			# The HTTP_REFERER grant that used to live here is gone: the header is supplied by
+			# the caller, so sending 'Referer: .../post.php?post=1&action=edit' opened this
+			# endpoint to anyone even with public invoice access switched off. The capability
+			# check below already covers the admin order screen's PDF button. Refs #419
+			# The native $_SESSION grant that used to live here is gone too. use_php_session()
+			# returns false and nothing in the plugin ever writes mw_wc_qbo_sync_pdf_referer, so
+			# it could only ever have been set from outside - a second way past this gate that
+			# granted nothing legitimate. Refs #419
+
+			// Allow access for logged-in users with appropriate capabilities
+			if ( is_user_logged_in() && ( current_user_can( 'edit_shop_orders' ) || current_user_can( 'manage_woocommerce' ) || current_user_can( 'manage_options' ) ) ) {
 				$ai_pdf = true;
 			}
-			
-			if(!empty($s_pdf_ref)){
-				$ai_pdf = true;
-			}
-			
-			if(get_option('mw_wc_qbo_sync_wam_mng_inv_ed') == 'true' || $ai_pdf || $cuc_mwc){
+
+			if(get_option('mw_wc_qbo_sync_wam_mng_inv_ed') == 'true' || $ai_pdf){
 				require_once plugin_dir_path( __FILE__ ) . 'partials/myworks-wc-qbo-sync-public-user-invoice-pdf.php';
 			}else{
 				echo 'Not Authorized';
-			}			
+			}
 			exit();
 		}
 

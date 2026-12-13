@@ -3,10 +3,10 @@ Contributors: myworksdesign
 Donate link: https://myworks.software
 Tags: quickbooks, quickbooks online, quickbooks desktop, woocommerce quickbooks, woocommerce quickbooks sync
 Requires at least: 5.3
-Stable tag: 3.0.3
+Stable tag: 3.1.2
 Requires PHP: 7.3
-Tested up to: 6.9
-License: GPLv2
+Tested up to: 7.2
+License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
 Automatically sync your customers, orders, inventory and more in real time between your WooCommerce store and QuickBooks! Requires a MyWorks account.
@@ -24,12 +24,12 @@ Save time, increase accuracy and grow your business by automating your store man
 
 *Requires a MyWorks forever free Launch or paid plan to connect to QuickBooks Online.*
 
-[*Using QuickBooks Desktop (Pro, Premier, Enterprise), QuickBooks POS, Xero or Shopify? We support these platforms as well (requires a different plan with us). Visit MyWorks to view our paid plans and sign up.*](https://myworks.software/pricing)
+[*Using QuickBooks Desktop (Pro, Premier, Enterprise), QuickBooks POS, Xero or Shopify? We support these platforms as well (requires a different plan with us). Visit MyWorks to view our paid plans and sign up.*](https://myworks.software/pricing/?utm_source=wordpress.org&utm_medium=referral&utm_campaign=myworks-woo-qbo&utm_content=readme)
 
 Work smarter, not harder. Give your business the automation and accuracy it needs with MyWorks WooCommerce Sync for QuickBooks! MyWorks will sync all of your WooCommerce and QuickBooks data automatically—including orders, inventory, customer information, payments, transaction fees, and advanced information like custom fields and more. 
 
 
-[*Check out our hundreds of 5-star reviews from WooCommerce store owners and accountants!*](https://myworks.software/integrations/woocommerce-quickbooks-sync/reviews/)
+[*Check out our hundreds of 5-star reviews from WooCommerce store owners and accountants!*](https://myworks.software/reviews/?utm_source=wordpress.org&utm_medium=referral&utm_campaign=myworks-woo-qbo&utm_content=readme)
 
 = Key Features =
 
@@ -46,12 +46,12 @@ The following features are a few reasons why MyWorks is the most powerful integr
 * Complete global tax + multi-currency support
 * Historical data access - easily selectively sync past customers, orders, products & more
 * Backed with our 24/7 5 star support + included setup call
-* And more! [*See our product page for more features*](https://myworks.software/integrations/woocommerce-quickbooks-sync/)
+* And more! [*See our product page for more features*](https://myworks.software/integrations/woocommerce-quickbooks-sync/?utm_source=wordpress.org&utm_medium=referral&utm_campaign=myworks-woo-qbo&utm_content=readme)
 
 
 = More Information =
 
-Requires a MyWorks account to connect to QuickBooks Online. Visit <https://myworks.software/pricing> to read more about MyWorks Sync, including documentation, setup steps, pricing and plans.
+Requires a MyWorks account to connect to QuickBooks Online. Visit [myworks.software/pricing](https://myworks.software/pricing/?utm_source=wordpress.org&utm_medium=referral&utm_campaign=myworks-woo-qbo&utm_content=readme) to read more about MyWorks Sync, including documentation, setup steps, pricing and plans.
 
 Pricing & Plans
 Launch: FREE (forever free)
@@ -60,7 +60,7 @@ Grow: $45/month (billed annually)
 Scale: $79/month (billed annually) 
 Soar: $99/month (billed annually)
 
-Visit <https://myworks.software/pricing> for more pricing details
+Visit [myworks.software/pricing](https://myworks.software/pricing/?utm_source=wordpress.org&utm_medium=referral&utm_campaign=myworks-woo-qbo&utm_content=readme) for more pricing details
 
 = Connection Information =
 
@@ -71,7 +71,7 @@ You will be able to connect to QuickBooks Online from within your account with u
 == Installation ==
 
 1. Install MyWorks Sync either via the Wordpress.org plugin repository, or by uploading the plugin files to wp-content/plugins on your site.
-2. Create an account with us (if you don't already have one) at <https://myworks.software/pricing>
+2. Create an account with us (if you don't already have one) at [myworks.software/pricing](https://myworks.software/pricing/?utm_source=wordpress.org&utm_medium=referral&utm_campaign=myworks-woo-qbo&utm_content=readme)
 3. Connect to QuickBooks Online from within your account with us.
 3. Visit MyWorks Sync > Connection in your WordPress Admin to finalize the connection.
 4. Follow the step by step wizard or visit <https://support.myworks.software> to view our docs.
@@ -79,22 +79,22 @@ You will be able to connect to QuickBooks Online from within your account with u
 == Frequently Asked Questions ==
 
 = What are the requirements to use MyWorks Sync? =
-MyWorks Sync requires a recent version of Wordpress (5.1+) with WooCommerce (4.0+) installed. Your server should run on Linux and have at least PHP 5.6. You also need an active trial or paid plan with MyWorks at <https://myworks.software/pricing>
+MyWorks Sync requires a recent version of Wordpress (5.1+) with WooCommerce (4.0+) installed. Your server should run on Linux and have at least PHP 5.6. You also need an active trial or paid plan with MyWorks at [myworks.software/pricing](https://myworks.software/pricing/?utm_source=wordpress.org&utm_medium=referral&utm_campaign=myworks-woo-qbo&utm_content=readme)
 
 = What QuickBooks countries/versions do you support? =
-MyWorks Sync supports any version/country of QuickBooks Online, including any tax and currency for your locale. We also support QuickBooks Desktop 2015 and later. If you have QuickBooks Desktop, visit our site at <https://myworks.software> to sign up and learn more.
+MyWorks Sync supports any version/country of QuickBooks Online, including any tax and currency for your locale. We also support QuickBooks Desktop 2015 and later. If you have QuickBooks Desktop, visit our site at [myworks.software](https://myworks.software/?utm_source=wordpress.org&utm_medium=referral&utm_campaign=myworks-woo-qbo&utm_content=readme) to sign up and learn more.
 
 = Do you support QuickBooks Desktop or POS? =
 We do support QuickBooks Desktop Pro, Premier and Enterprise - 2015 and later. We also support QuickBooks POS Basic, Pro & Multi-Store - V8 and later. This requires a different plugin than this one, so visit our site below to sign up for a plan and download.
-<https://myworks.software/integrations/sync-woocommerce-quickbooks-desktop>
+[myworks.software/integrations/woocommerce-quickbooks-sync/quickbooks-desktop](https://myworks.software/integrations/woocommerce-quickbooks-sync/quickbooks-desktop/?utm_source=wordpress.org&utm_medium=referral&utm_campaign=myworks-woo-qbo&utm_content=readme)
 
 = Do you support Shopify? =
 We do support syncing Shopify with QuickBooks Online and Desktop! Find out more on our site below.
-<https://myworks.software/integrations/shopify-sync-for-quickbooks>
+[myworks.software/integrations/shopify-sync-for-quickbooks](https://myworks.software/integrations/shopify-sync-for-quickbooks/?utm_source=wordpress.org&utm_medium=referral&utm_campaign=myworks-woo-qbo&utm_content=readme)
 
 = Do you support Xero? =
 We do support syncing with Xero, with the same robust features included in our QuickBooks Sync. You can view our sync with Xero here.
-<https://myworks.software/integrations/woocommerce-xero-sync>
+[myworks.software/integrations/woocommerce-xero-sync](https://myworks.software/integrations/woocommerce-xero-sync/?utm_source=wordpress.org&utm_medium=referral&utm_campaign=myworks-woo-qbo&utm_content=readme)
 
 = Do you have a free trial? =
 Even better! We have a completely free Launch plan you can use to get up and syncing right away. As your order volume / functionality needs grow, you can change to our paid plans at any time.
@@ -154,6 +154,58 @@ A: There sure are! We support over 25+ popular WooCommerce extensions - all incl
 6. Advanced payment syncing, including transaction fees & multicurrency support.
 
 == Changelog ==
+= 2026-11-17 version 3.1.1 =
+* Resolved issue causing QuickBooks to reject non-US orders and refunds that include shipping with Error 6000 "QuickBooks encountered an error while calculating tax", following a QuickBooks change on November 13
+* Resolved issue causing order and payment syncs to fail on stores running HPOS when add-ons such as gift cards or shipment tracking had saved data on the order
+* Resolved issue causing a refunded order to also be voided in QuickBooks when it was later cancelled, on stores running HPOS
+* Resolved issue preventing QuickBooks payments from updating the matching WooCommerce order's status
+* Resolved issue causing tax-inclusive line items to sync to QuickBooks a penny high
+* Resolved issue causing the refund reason to be missing from QuickBooks refund receipts on stores running HPOS
+* Resolved issue causing the refund count and pagination on Push > Refund to be wrong on stores running HPOS
+* Resolved issue causing real-time product updates to be dropped instead of queued once the monthly order limit was reached
+* Resolved issue causing the order invoice PDF button to show "You are not authorized to view this document"
+* Resolved issue causing plugin activation to fail when a file from an older version of the plugin was still present
+* Improved settings not included in your plan so they are shown disabled with an explanation, instead of hidden
+* Improved "Sync all orders to one QuickBooks Customer" so it is available on every plan
+* Changed transaction fee syncing to require the Rise plan or higher
+* Improved security by requiring a nonce and capability check to delete items from the sync queue
+* Improved log directory protection on Apache servers
+* Improved compatibility with PHP 8.5
+
+= 2026-08-28 version 3.1.0 =
+* Added average monthly order volume to the usage data sent to MyWorks, to help us support your store
+* Added Map > Rules to map orders to QuickBooks accounts, classes and locations based on your own conditions
+* Added support for Intuit Enterprise Suite (IES) Dimensions, including mapping on products, variations, shipping methods, coupons and rules
+* Added support for additional QuickBooks Online custom fields, including for Intuit Enterprise Suite companies
+* Added Map > Coupons to map WooCommerce coupons to QuickBooks items and sync them as their own line item
+* Added an "Other" payment method mapping so orders with an unmapped or missing payment method still sync
+* Added a setting to use your WooCommerce custom order number as the QuickBooks order number
+* Added a setting to add a prefix to the QuickBooks order number
+* Added support for a qb_service_date line item meta value to set the Service Date in QuickBooks
+* Added a "Rescan QuickBooks Data" option across the Map pages
+* Added an order sync limit that pauses syncing and queues activity, with an admin notice, instead of dropping orders
+* Added support for Windows and IIS servers, including TLS certificate handling and log directory protection
+* Improved the Sync Log with a clearer action column, product warnings, and direct links to the related WooCommerce order
+* Improved order sync error messages to name the exact line item that could not be resolved, and to automatically re-map stale QuickBooks items
+* Improved security with nonce and capability checks across all admin pages, actions and AJAX requests
+* Improved performance by reducing the work done on every page load and by indexing the sync log
+* Improved product and customer dropdowns, automatically switching to search-as-you-type on larger stores
+* Improved compatibility with PHP 8.3 and 8.4
+* Resolved issue causing shipping tax to be sent without the combined tax rate on orders with multiple tax rates
+* Resolved issue causing partial shipping refunds to sync the full shipping amount on stores running HPOS
+* Resolved issue causing batch deposit orders to be grouped into the wrong day on stores running HPOS
+* Resolved issue preventing imported payments from matching orders when "Use Next QuickBooks Order #" is enabled
+* Resolved issue causing an order to be exported twice after a sync attempt was interrupted
+* Resolved issue causing products with quotes or other special characters in their name to fail to sync or map
+* Resolved issue causing very small unit prices to be rounded incorrectly
+* Resolved issue causing refunds to send an incorrect shipping quantity to QuickBooks
+* Resolved issue preventing guests from viewing the invoice PDF on their order
+* Resolved issue causing inventory to sync unnecessarily when QuickBooks and WooCommerce stock already matched
+* Resolved issue causing fees on tax inclusive orders to sync without the inclusive tax amount
+* Resolved issue syncing orders for users with no role or multiple roles when using "Sync all orders to one QuickBooks Customer"
+* Resolved issue preventing the Refresh License and Check License buttons from clearing the cached license
+* Resolved fatal error on PHP 8 when syncing a product with an unsupported image type
+
 = 2025-12-19 version 3.0.3 =
 * Improved order date handling for stores not yet running HPOS
 * Improved view of PDF in WooCommerce order widget

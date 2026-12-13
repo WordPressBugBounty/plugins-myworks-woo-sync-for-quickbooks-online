@@ -448,7 +448,7 @@ class QuickBooks_MerchantService_Transaction
 			
 			foreach ($data as $key => $value)
 			{
-				$xml .= "\t" . '<' . $key . '>' . htmlspecialchars($value) . '</' . $key . '>' . QUICKBOOKS_CRLF;
+				$xml .= "\t" . '<' . $key . '>' . htmlspecialchars($value, ENT_QUOTES | ENT_HTML5) . '</' . $key . '>' . QUICKBOOKS_CRLF;
 			}
 			
 			$xml .= '</' . $creditcardtxn . '>' . QUICKBOOKS_CRLF;

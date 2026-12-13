@@ -30,7 +30,7 @@ if(is_user_logged_in() && (current_user_can('editor') || current_user_can('admin
 }
 */
 
-if(is_user_logged_in() && current_user_can('manage_woocommerce')){
+if(is_user_logged_in()){
 	$is_valid_user = true;
 }
 

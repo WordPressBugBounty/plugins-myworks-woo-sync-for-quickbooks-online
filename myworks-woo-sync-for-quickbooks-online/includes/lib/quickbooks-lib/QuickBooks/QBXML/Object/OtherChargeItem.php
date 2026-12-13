@@ -173,7 +173,7 @@ class QuickBooks_QBXML_Object_OtherChargeItem extends QuickBooks_QBXML_Object
 		
 		if (!is_null($enable))
 		{
-			$this->_is_sales_and_purchase = (boolean) $enable;
+			$this->_is_sales_and_purchase = (bool)$enable;
 		}
 		
 		return $current;
@@ -191,7 +191,7 @@ class QuickBooks_QBXML_Object_OtherChargeItem extends QuickBooks_QBXML_Object
 		
 		if (!is_null($enable))
 		{
-			$this->_is_sales_and_purchase = ! (boolean) $enable;
+			$this->_is_sales_and_purchase = ! (bool)$enable;
 		} 
 		
 		return $current;

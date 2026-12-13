@@ -41,11 +41,11 @@ class QuickBooks_WebConnector_QWC
 	protected $_appid;
 	
 	const SUPPORTED_DEFAULT = '';
-	const SUPPORTED_ALL = '0x0';
-	const SUPPORTED_SIMPLESTART = '0x1'; 
-	const SUPPORTED_PRO = '0x2'; 
-	const SUPPORTED_PREMIER = '0x4'; 
-	const SUPPORTED_ENTERPRISE = '0x8';
+	const SUPPORTED_ALL = '0';
+	const SUPPORTED_SIMPLESTART = '1';
+	const SUPPORTED_PRO = '2';
+	const SUPPORTED_PREMIER = '4';
+	const SUPPORTED_ENTERPRISE = '8';
 
 	const PERSONALDATA_DEFAULT = '';
 	const PERSONALDATA_NOTNEEDED = 'pdpNotNeeded';
@@ -189,12 +189,12 @@ class QuickBooks_WebConnector_QWC
 		
 		$xml .= '<?xml version="1.0"?>' . QUICKBOOKS_CRLF;
 		$xml .= '<QBWCXML>' . QUICKBOOKS_CRLF;
-		$xml .= "\t" . '<AppName>' . htmlspecialchars($name) . '</AppName>' . QUICKBOOKS_CRLF;
-		$xml .= "\t" . '<AppID>' . htmlspecialchars($appid) . '</AppID>' . QUICKBOOKS_CRLF;
-		$xml .= "\t" . '<AppURL>' . htmlspecialchars($appurl) . '</AppURL>' . QUICKBOOKS_CRLF;
-		$xml .= "\t" . '<AppDescription>' . htmlspecialchars($descrip) . '</AppDescription>' . QUICKBOOKS_CRLF;
-		$xml .= "\t" . '<AppSupport>' . htmlspecialchars($appsupport) . '</AppSupport>' . QUICKBOOKS_CRLF;
-		$xml .= "\t" . '<UserName>' . htmlspecialchars($username) . '</UserName>' . QUICKBOOKS_CRLF;
+		$xml .= "\t" . '<AppName>' . htmlspecialchars($name, ENT_QUOTES | ENT_HTML5) . '</AppName>' . QUICKBOOKS_CRLF;
+		$xml .= "\t" . '<AppID>' . htmlspecialchars($appid, ENT_QUOTES | ENT_HTML5) . '</AppID>' . QUICKBOOKS_CRLF;
+		$xml .= "\t" . '<AppURL>' . htmlspecialchars($appurl, ENT_QUOTES | ENT_HTML5) . '</AppURL>' . QUICKBOOKS_CRLF;
+		$xml .= "\t" . '<AppDescription>' . htmlspecialchars($descrip, ENT_QUOTES | ENT_HTML5) . '</AppDescription>' . QUICKBOOKS_CRLF;
+		$xml .= "\t" . '<AppSupport>' . htmlspecialchars($appsupport, ENT_QUOTES | ENT_HTML5) . '</AppSupport>' . QUICKBOOKS_CRLF;
+		$xml .= "\t" . '<UserName>' . htmlspecialchars($username, ENT_QUOTES | ENT_HTML5) . '</UserName>' . QUICKBOOKS_CRLF;
 		$xml .= "\t" . '<OwnerID>' . $ownerid . '</OwnerID>' . QUICKBOOKS_CRLF;
 		$xml .= "\t" . '<FileID>' . $fileid . '</FileID>' . QUICKBOOKS_CRLF;
 		$xml .= "\t" . '<QBType>' . $qbtype . '</QBType>' . QUICKBOOKS_CRLF;

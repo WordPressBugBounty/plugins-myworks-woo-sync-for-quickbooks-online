@@ -274,6 +274,10 @@ class QB_Online_Admin_Setup_Wizard {
 	}
 
 	public function connect_to_qb_setup() {
+		// Both fields render empty on this step; declare them so PHP 8 does not warn about
+		// undefined variables inside the value attributes. Refs #417
+		$qb_licesnse_key = '';
+		$qb_access_token = '';
 		?>
 <form method="post" class="address-step" action="<?php echo esc_url( $this->get_next_step_link() ); ?>">
 			<p class="store-setup"><?php esc_html_e( 'You are just a few steps away from syncing your store to QuickBooks. Let\'s get started!', 'woocommerce' ); ?></p>

@@ -496,7 +496,21 @@ class QuickBooks_HTTP
 
 		$params[CURLOPT_RETURNTRANSFER] = true;
 		$params[CURLOPT_URL] = $url . $query;
-		//$params[CURLOPT_TIMEOUT] = 15;
+		// A request with no timeout can hang curl_exec() indefinitely if QBO never responds
+		// (PHP's max_execution_time does not count network wait on Linux). The hung worker is
+		// eventually killed by the host mid-export, leaving a transaction created in QBO with
+		// no local log/meta record - the root cause of duplicate order exports (issue #360).
+		//
+		// The budget is request-aware (#425): a wp-admin or front-end page render
+		// gets a short one because a human is watching a blank screen for the whole
+		// of it, while cron/AJAX/CLI keep the long one a bulk push needs. Falls back
+		// to the previous fixed values if the plugin guard is not loaded.
+		$params[CURLOPT_CONNECTTIMEOUT] = function_exists('mw_wc_qbo_sync_http_connecttimeout')
+			? mw_wc_qbo_sync_http_connecttimeout()
+			: (defined('MW_QBO_SYNC_HTTP_CONNECTTIMEOUT') ? MW_QBO_SYNC_HTTP_CONNECTTIMEOUT : 15);
+		$params[CURLOPT_TIMEOUT] = function_exists('mw_wc_qbo_sync_http_timeout')
+			? mw_wc_qbo_sync_http_timeout()
+			: (defined('MW_QBO_SYNC_HTTP_TIMEOUT') ? MW_QBO_SYNC_HTTP_TIMEOUT : 120);
 		$params[CURLOPT_HTTPHEADER] = $headers;
 		$params[CURLOPT_ENCODING] = '';			// This makes it say it supports gzip *and* deflate
 
@@ -516,6 +530,19 @@ class QuickBooks_HTTP
 		if (!$this->_verify_host)
 		{
 			$params[CURLOPT_SSL_VERIFYHOST] = 0;
+		}
+
+		// Windows PHP ships with no CA trust store (curl.cainfo unset in php.ini), so
+		// with verification left on (the default here) every HTTPS request to Intuit
+		// fails TLS before any HTTP response exists. Rather than disabling verification,
+		// point cURL at the CA bundle WordPress ships; other platforms are untouched.
+		if (PHP_OS_FAMILY === 'Windows' && defined('ABSPATH'))
+		{
+			$wp_ca_bundle = ABSPATH . WPINC . '/certificates/ca-bundle.crt';
+			if (is_readable($wp_ca_bundle))
+			{
+				$params[CURLOPT_CAINFO] = $wp_ca_bundle;
+			}
 		}
 
 		// Check for an SSL certificate (HOSTED model of communication)
@@ -590,6 +617,13 @@ class QuickBooks_HTTP
 		$this->_log('HTTP response: ' . substr($response, 0, 500) . '...', QUICKBOOKS_LOG_VERBOSE);
 
 		$this->_last_info = curl_getinfo($ch);
+
+		// Feed the outcome to the circuit breaker so a QBO outage costs one slow
+		// request per cooldown window rather than one per page view (#425).
+		if (function_exists('mw_wc_qbo_sync_note_curl_result'))
+		{
+			mw_wc_qbo_sync_note_curl_result('qbo', curl_errno($ch));
+		}
 
 		if (curl_errno($ch))
 		{

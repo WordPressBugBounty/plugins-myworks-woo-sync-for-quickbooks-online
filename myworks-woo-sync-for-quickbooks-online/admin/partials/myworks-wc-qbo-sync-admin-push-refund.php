@@ -40,26 +40,36 @@
 	$show_sync_status = $MSQS_QL->if_show_sync_status($items_per_page);
 	$sstchc = (!$show_sync_status)?'class="sstchc"':'';
 	
+	# Detection restored to match admin-push-invoice.php: while it was commented out
+	# $is_qb_next_ord_num was always false, so under QuickBooks-generated numbering this
+	# screen looked refunds up by the WooCommerce order number plus prefix instead of the
+	# stored _mw_qbo_sync_ord_doc_no, and already-synced refunds showed as unsynced.
+	#
+	# Computed before the $show_sync_status guard: the row loop below uses both of these
+	# whether or not the guard ran, so leaving them inside it left them undefined and the
+	# DOM key falling back to the WooCommerce order number. Refs #419
+	$is_qb_next_ord_num = false;
+	if($MSQS_QL->option_checked('mw_wc_qbo_sync_use_qb_next_ord_num_iowon') && !$MSQS_QL->get_qbo_company_setting('is_custom_txn_num_allowed')){
+		$is_qb_next_ord_num = true;
+	}
+	$order_prefix = !$is_qb_next_ord_num ? trim($MSQS_QL->get_option('mw_wc_qbo_sync_order_doc_num_prefix')) : '';
+
 	$push_map_data_arr = array();
 	if($show_sync_status && is_array($wc_refund_list) && count($wc_refund_list)){
 		$refund_item_ids_arr = array();
-		/**/
-		$is_qb_next_ord_num = false;
-		/*
-		if($MSQS_QL->option_checked('mw_wc_qbo_sync_use_qb_next_ord_num_iowon') && !$MSQS_QL->get_qbo_company_setting('is_custom_txn_num_allowed')){
-			$is_qb_next_ord_num = true;
-		}
-		*/
-		
+
 		foreach($wc_refund_list as $refund_details){
 			//$refund_item_ids_arr[] = "'".$refund_details['order_id'].'-'.$refund_details['ID']."'";
 			/**/
 			if(!$is_qb_next_ord_num){
 				$wc_inv_no = $MSQS_QL->get_woo_ord_number_from_order($refund_details['order_id']);
 				$ord_id_num = ($wc_inv_no!='')?$wc_inv_no:$refund_details['order_id'];
+				if(!empty($order_prefix)){
+					$ord_id_num = $order_prefix . $ord_id_num;
+				}
 			}else{
 				// HPOS Compatible meta retrieval
-				if (get_option('woocommerce_custom_orders_table_enabled') === 'yes') {
+				if (class_exists('Automattic\\WooCommerce\\Utilities\\OrderUtil') && \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled()) {
 					$order = wc_get_order($refund_details['order_id']);
 					$ord_id_num = $order ? $order->get_meta('_mw_qbo_sync_ord_doc_no', true) : '';
 				} else {
@@ -98,7 +108,11 @@
 									  &nbsp;
 									  <input style="width:130px;" class="mwqs_datepicker" placeholder="<?php echo esc_html__('To yyyy-mm-dd','mw_wc_qbo_sync')?>" type="text" id="refund_date_to" value="<?php echo esc_attr($refund_date_to);?>">									  
 									  &nbsp;
-									  <?php if( $html_section=false):?>
+									  <?php // Intentionally hidden. Was `if($html_section=false)` - an assignment, not a comparison, so it
+									  // always evaluated false and PHPCS flagged Generic.CodeAnalysis.AssignmentInCondition.
+									  // Kept as an explicit `false` so the markup stays available to re-enable rather than
+									  // being deleted. Refs #419 ?>
+									  <?php if(false):?>
 									  <span>
 										  <select style="width:130px;" name="refund_status_srch" id="refund_status_srch">
 											<option value="">All</option>
@@ -231,18 +245,22 @@
 														<?php
 															//$r_key = $refund_details['order_id'].'-'.$refund_details['ID'];
 															$ord_id_num = ($wc_inv_no!='')?$wc_inv_no:$refund_details['order_id'];
+									if(!empty($order_prefix)){
+										$ord_id_num = $order_prefix . $ord_id_num;
+									}
 															
-															/*
-															if($is_qb_next_ord_num){
-																// HPOS Compatible meta retrieval
-			if (get_option('woocommerce_custom_orders_table_enabled') === 'yes') {
-				$order = wc_get_order($refund_details['order_id']);
-				$ord_id_num = $order ? $order->get_meta('_mw_qbo_sync_ord_doc_no', true) : '';
-			} else {
-				$ord_id_num = get_post_meta($refund_details['order_id'],'_mw_qbo_sync_ord_doc_no',true);
-			}
-															}
-															*/
+											# Must resolve the same way $refund_item_ids_arr does above, or the
+											# lookup keys and these DOM ids disagree under QuickBooks numbering
+											# and the sync status never renders. Refs #419
+											if($is_qb_next_ord_num){
+												// HPOS Compatible meta retrieval
+												if (class_exists('Automattic\\WooCommerce\\Utilities\\OrderUtil') && \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled()) {
+													$r_key_order = wc_get_order($refund_details['order_id']);
+													$ord_id_num = $r_key_order ? $r_key_order->get_meta('_mw_qbo_sync_ord_doc_no', true) : '';
+												} else {
+													$ord_id_num = get_post_meta($refund_details['order_id'],'_mw_qbo_sync_ord_doc_no',true);
+												}
+											}
 															
 															$r_key = $ord_id_num.'-'.$refund_details['ID'];
 															

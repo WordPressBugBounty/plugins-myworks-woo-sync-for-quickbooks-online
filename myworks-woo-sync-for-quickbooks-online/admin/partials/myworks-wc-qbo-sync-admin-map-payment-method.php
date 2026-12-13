@@ -41,6 +41,85 @@ if($MSQS_QL->use_new_qbo_local_data('vendor') && $MSQS_QL->get_option('mw_wc_qbo
 }
 
 if (! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_map_wc_qbo_payment_methods', 'map_wc_qbo_payment_method' ) ) {
+	# A nonce proves intent, not authorization: this block deletes and rewrites every
+	# payment-method mapping, so require the WooCommerce capability too rather than
+	# relying on the admin menu having gated the page at render time. Refs #412
+	if ( ! current_user_can( 'manage_woocommerce' ) ) {
+		wp_die( esc_html__( 'You do not have permission to change these mappings.', 'mw_wc_qbo_sync' ), '', array( 'response' => 403 ) );
+	}
+
+	# The client-side check in mw_pmm_f_validation() is user feedback only: a crafted POST,
+	# or a browser with JS disabled, would otherwise reach the DELETE below and store a row
+	# with payment syncing on and no QuickBooks account. Validate before anything is deleted
+	# and bail leaving the existing mappings untouched. Refs #412
+	$pm_missing_acc = array();
+	$pm_checked_rows = array();
+	$pm_batch_rows = array();
+	foreach($_POST as $pmv_k=>$pmv_val){
+		if(preg_match('#^pm__#',$pmv_k) !== 1){
+			continue;
+		}
+
+		$pmv_arr = explode('__',$pmv_k);
+		if(count($pmv_arr) <= 2){
+			continue;
+		}
+
+		$pmv_m = sanitize_text_field($pmv_arr[1]);
+		$pmv_c = sanitize_text_field($pmv_arr[2]);
+		if($pmv_m=='' || $pmv_c==''){
+			continue;
+		}
+
+		# Same first-wins de-dupe as the save loop, so the hidden __PMC input can't shadow the select.
+		if(isset($pm_checked_rows[$pmv_m.'__'.$pmv_c])){
+			continue;
+		}
+		$pm_checked_rows[$pmv_m.'__'.$pmv_c] = true;
+
+		if(!isset($_POST[$pmv_m.'__'.$pmv_c.'_ep']) || sanitize_text_field(wp_unslash($_POST[$pmv_m.'__'.$pmv_c.'_ep'])) !== '1'){
+			continue;
+		}
+
+		# A non-scalar value (pm__gateway__currency[]) only comes from a crafted request. Reject
+		# it here, ahead of the batch exemption below, so it can't slip through on a batch row:
+		# the save loop casts with (int), and PHP turns a non-empty array into 1, which would
+		# then be stored as the account id. Refs #412
+		if(is_array($pmv_val)){
+			$pm_missing_acc[] = $pmv_m;
+			continue;
+		}
+
+		# Mirror the effective-batch downgrade the save loop applies below: a batch row deposits
+		# to the holding account instead, so it needs no QuickBooks account of its own.
+		$pmv_batch = (isset($_POST[$pmv_m.'__'.$pmv_c.'_ebatch']) && sanitize_text_field(wp_unslash($_POST[$pmv_m.'__'.$pmv_c.'_ebatch'])) === '1');
+		$pmv_udf = (isset($_POST[$pmv_m.'__'.$pmv_c.'_udfacc']))?(int) sanitize_text_field(wp_unslash($_POST[$pmv_m.'__'.$pmv_c.'_udfacc'])):0;
+		$pmv_utc = (isset($_POST[$pmv_m.'__'.$pmv_c.'_dct']))?sanitize_text_field(wp_unslash($_POST[$pmv_m.'__'.$pmv_c.'_dct'])):'';
+		if($pmv_utc!=''){
+			$pmv_utc_arr = $MSQS_QL->get_dps_utc_time_arr();
+			if(!is_array($pmv_utc_arr) || !isset($pmv_utc_arr[$pmv_utc])){
+				$pmv_utc = '';
+			}
+		}
+
+		if($pmv_batch && $pmv_udf >= 1 && $pmv_utc != ''){
+			# Remember it. The save predicate below persists a row only when it has an account
+			# or a term, so without this a valid batch row carrying neither would be dropped -
+			# and the DELETE has already cleared the table by then. Refs #412
+			$pm_batch_rows[$pmv_m.'__'.$pmv_c] = true;
+			continue;
+		}
+
+		if((int) $pmv_val < 1){
+			$pm_missing_acc[] = $pmv_m;
+		}
+	}
+
+	if(!empty($pm_missing_acc)){
+		$MSQS_QL->set_session_val('map_page_update_message',__('No changes were saved. Select a QuickBooks account for every payment method with payment syncing enabled: ','mw_wc_qbo_sync') . implode(', ',array_unique($pm_missing_acc)));
+		$MSQS_QL->redirect($page_url);
+	}
+
 	$table = $wpdb->prefix.'mw_wc_qbo_sync_paymentmethod_map';
 	
 	// Validate table name for security and use esc_sql for table name
@@ -78,7 +157,7 @@ if (! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_map_wc_qbo_pa
 				
 				$term_id = (int) (isset($_POST[$p_method.'__'.$p_cur.'_term']))?sanitize_text_field($_POST[$p_method.'__'.$p_cur.'_term']):0;
 				
-				if($q_a_id || $term_id>0){					
+				if($q_a_id || $term_id>0 || isset($pm_batch_rows[$p_method.'__'.$p_cur])){					
 					$p_map_tran = 0;
 			
 					if(isset($_POST[$p_method.'__'.$p_cur.'_transaction']) && sanitize_text_field($_POST[$p_method.'__'.$p_cur.'_transaction']) === '1'){
@@ -104,6 +183,14 @@ if (! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_map_wc_qbo_pa
 					
 					if(isset($_POST[$p_method.'__'.$p_cur.'_er']) && sanitize_text_field($_POST[$p_method.'__'.$p_cur.'_er']) === '1'){
 						$p_map_er = 1;
+					}
+					
+					# Transaction fee syncing is not included in Launch. The tickboxes are rendered
+					# disabled, but that only holds in the browser - enforce it here too so a crafted
+					# POST cannot store the flags. Refs #442
+					if($MSQS_QL->is_plg_lc_p_l()){
+						$p_map_tran = 0;
+						$p_map_tr = 0;
 					}
 					
 					$p_txn_exp_acc = (int) (isset($_POST[$p_method.'__'.$p_cur.'_expacc']))?sanitize_text_field($_POST[$p_method.'__'.$p_cur.'_expacc']):0;
@@ -216,6 +303,10 @@ if (! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_map_wc_qbo_pa
 			}
 		 }
 	 }
+	 // Track Mixpanel event
+	 if ( class_exists( 'MyWorks_WC_QBO_Sync_Mixpanel_Integration' ) ) {
+		 MyWorks_WC_QBO_Sync_Mixpanel_Integration::track_event( 'Map: Saved', array( 'map_type' => 'payment-method' ) );
+	 }
 	 $MSQS_QL->set_session_val('map_page_update_message',__('Payment methods mapped successfully.','mw_wc_qbo_sync'));
 	 $MSQS_QL->redirect($page_url);	 
 }
@@ -236,9 +327,13 @@ if(is_array($available_gateways) && count($available_gateways)){
 	foreach($available_gateways as $key=>$value){
 		if($value->enabled=='yes'){
 			$wc_p_methods[$value->id] = $value->title;
-		}		
+		}
 	}
 }
+
+// Fallback mapping for orders whose payment method is empty, "other", or otherwise unmapped.
+// Keyed 'other' to match WooCommerce core's manual-order "Other" value. Refs Xero#78
+$wc_p_methods['other'] = __('Other (Orders with no payment method)', 'mw_wc_qbo_sync');
 
 $is_valid_pm = false;
 if(is_array($wc_p_methods) && count($wc_p_methods) && is_array($wc_currency_list) && count($wc_currency_list)){
@@ -331,7 +426,7 @@ $disable_this_section = true;
 						<div class="col s12 m12 l12">
 							<?php foreach($wc_p_methods as $pm_key => $pm_val):?>							
 							<div class="pm_map_list" style="margin:10px 0px 10px 0px;">
-								<h5><?php echo esc_html($pm_val.' ('.esc_attr($pm_key).')');?></h5>
+								<h5><?php echo ($pm_key === 'other') ? esc_html($pm_val) : esc_html($pm_val.' ('.esc_attr($pm_key).')');?></h5>
 								<div class="myworks-wc-qbo-sync-table-responsive">
 								<table class="mw-qbo-sync-settings-table menu-blue-bg menu-bg-a new-table mw_pmm_tbl" style="width:100%" cellpadding="5" cellspacing="5">
 									<thead>
@@ -431,12 +526,12 @@ $disable_this_section = true;
 										</td>
 										<?php foreach($wc_currency_list as $c_val){?>			
 										<td>
-											<input class="pm_chk" type="checkbox" value="1" name="<?php echo esc_attr($pm_key);?>__<?php echo esc_attr($c_val);?>_er" id="<?php echo esc_attr($pm_key);?>__<?php echo esc_attr($c_val);?>_er">
+											<input class="pm_chk" type="checkbox" value="1" <?php if($MSQS_QL->is_plg_lc_p_l()){ echo 'disabled="disabled" title="'.esc_attr__('Upgrade your plan to enable Refund Syncing','mw_wc_qbo_sync').'"'; } ?> name="<?php echo esc_attr($pm_key);?>__<?php echo esc_attr($c_val);?>_er" id="<?php echo esc_attr($pm_key);?>__<?php echo esc_attr($c_val);?>_er">
 										</td>
 										<?php }?>
 										<td>
 											<div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
-											<span class="tooltiptext"><?php echo esc_html__('Enable the syncing of refunds made with this gateway in this specific currency. If not enabled, refunds will not be synced in real time to QuickBooks Online.','mw_wc_qbo_sync') ?></span>
+											<span class="tooltiptext"><?php echo $MSQS_QL->is_plg_lc_p_l() ? esc_html__('Refund Syncing requires a paid plan. Upgrade your plan to enable the syncing of refunds to QuickBooks Online.','mw_wc_qbo_sync') : esc_html__('Enable the syncing of refunds made with this gateway in this specific currency. If not enabled, refunds will not be synced in real time to QuickBooks Online.','mw_wc_qbo_sync') ?></span>
 											</div>
                                         </td>
 									</tr>
@@ -447,12 +542,12 @@ $disable_this_section = true;
 										</td>
 										<?php foreach($wc_currency_list as $c_val){?>			
 										<td>
-											<input data-cba="<?php echo esc_attr($pm_key);?>__<?php echo esc_attr($c_val);?>_expacc" type="checkbox" class="pm_chk_trn pm_chk" name="<?php echo esc_attr($pm_key);?>__<?php echo esc_attr($c_val);?>_transaction" id="<?php echo esc_attr($pm_key);?>__<?php echo esc_attr($c_val);?>_transaction" value="1">
+											<input data-cba="<?php echo esc_attr($pm_key);?>__<?php echo esc_attr($c_val);?>_expacc" type="checkbox" class="pm_chk_trn pm_chk" <?php if($MSQS_QL->is_plg_lc_p_l()){ echo 'disabled="disabled" title="'.esc_attr__('Upgrade your plan to enable Transaction Fee Syncing','mw_wc_qbo_sync').'"'; } ?> name="<?php echo esc_attr($pm_key);?>__<?php echo esc_attr($c_val);?>_transaction" id="<?php echo esc_attr($pm_key);?>__<?php echo esc_attr($c_val);?>_transaction" value="1">
 										</td>
 										<?php }?>
 										<td>
 										<div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
-										  <span class="tooltiptext"><?php echo esc_html__('Enable the syncing of transaction fees to QuickBooks Online. <br><br>These will show up as a journal entry in QuickBooks Online crediting the bank account chosen to the left and debiting the expense account chosen to the right on this page.<br><br> NOTE: Transaction fees will only be synced if this option is turned on and transaction fees are recorded in woocommerce by the gateway.','mw_wc_qbo_sync') ?></span>
+										  <span class="tooltiptext"><?php echo $MSQS_QL->is_plg_lc_p_l() ? esc_html__('Transaction Fee Syncing requires a paid plan. Upgrade your plan to enable the syncing of transaction fees to QuickBooks Online.','mw_wc_qbo_sync') : esc_html__('Enable the syncing of transaction fees to QuickBooks Online. <br><br>These will show up as a journal entry in QuickBooks Online crediting the bank account chosen to the left and debiting the expense account chosen to the right on this page.<br><br> NOTE: Transaction fees will only be synced if this option is turned on and transaction fees are recorded in woocommerce by the gateway.','mw_wc_qbo_sync') ?></span>
 										</div>
                                         </td>
 									</tr>
@@ -464,7 +559,7 @@ $disable_this_section = true;
 										
 										<?php foreach($wc_currency_list as $c_val){?>			
 										<td class="new-widt">
-											<select style="background-color:#f4f4f4" disabled="disabled" title="Enable transaction Fee first" class="qbo_select" name="<?php echo esc_attr($pm_key);?>__<?php echo esc_attr($c_val);?>_expacc" id="<?php echo esc_attr($pm_key);?>__<?php echo esc_attr($c_val);?>_expacc">
+											<select style="background-color:#f4f4f4" disabled="disabled" title="<?php echo $MSQS_QL->is_plg_lc_p_l() ? esc_attr__('Upgrade your plan to enable Transaction Fee Syncing','mw_wc_qbo_sync') : esc_attr__('Enable transaction Fee first','mw_wc_qbo_sync');?>" class="qbo_select" name="<?php echo esc_attr($pm_key);?>__<?php echo esc_attr($c_val);?>_expacc" id="<?php echo esc_attr($pm_key);?>__<?php echo esc_attr($c_val);?>_expacc">
 												<?php echo wp_kses($qbo_account_options_all, array('option' => array('value' => array())));?>
 											</select>
 										</td>
@@ -482,7 +577,7 @@ $disable_this_section = true;
 										</td>
 										<?php foreach($wc_currency_list as $c_val){?>			
 										<td>
-											<input class="pm_chk" type="checkbox" value="1" name="<?php echo esc_attr($pm_key);?>__<?php echo esc_attr($c_val);?>_tr" id="<?php echo esc_attr($pm_key);?>__<?php echo esc_attr($c_val);?>_tr">
+											<input class="pm_chk" type="checkbox" value="1" <?php if($MSQS_QL->is_plg_lc_p_l()){ echo 'disabled="disabled" title="'.esc_attr__('Upgrade your plan to enable Transaction Fee Refund Syncing','mw_wc_qbo_sync').'"'; } ?> name="<?php echo esc_attr($pm_key);?>__<?php echo esc_attr($c_val);?>_tr" id="<?php echo esc_attr($pm_key);?>__<?php echo esc_attr($c_val);?>_tr">
 										</td>
 										<?php }?>
 										<td>
@@ -1222,6 +1317,7 @@ $disable_this_section = true;
 				
 				function mw_pmm_f_validation(){
 					var ive = false;
+					var nda = false;
 					jQuery('.pm_chk_ep').each(function(){
 						if(jQuery(this).is(':checked')){
 							epf_id = jQuery(this).attr('id');
@@ -1237,11 +1333,23 @@ $disable_this_section = true;
 								ive = true;
 							}
 							
+							// A payment-enabled row with no QuickBooks account sends DepositToAccountRef = 0,
+							// which QuickBooks rejects. Batch rows deposit to the holding account checked
+							// above, so the account is only required when batch is off. Refs #412
+							if(!bs_enb && Mw_isEmpty(jQuery('#pm__'+epf_id_st).val())){
+								nda = true;
+							}
+							
 						}
 					});
 					
 					if(ive){
 						alert('Plesae select deposit schedule, cron time and batch payment holding account if batch payment enabled');
+						return false;
+					}
+					
+					if(nda){
+						alert('Please select a QuickBooks account for all payment methods with payment syncing enabled');
 						return false;
 					}
 					

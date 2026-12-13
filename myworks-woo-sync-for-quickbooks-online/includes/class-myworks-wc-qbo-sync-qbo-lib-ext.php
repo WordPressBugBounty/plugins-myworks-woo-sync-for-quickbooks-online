@@ -62,7 +62,9 @@ class MyWorks_WC_QBO_Sync_QBO_Lib_Ext extends MyWorks_WC_QBO_Sync_QBO_Lib{
 		
 		if($this->option_checked('mw_wc_qbo_sync_sqaiw_v_sec')){
 			add_action( 'woocommerce_product_after_variable_attributes', array($this,'qb_variation_data_fields'), 10, 3 );
-			add_action( 'woocommerce_save_product_variation', array($this,'qb_variation_data_save_fields'), 10, 2 );	
+			// qb_variation_data_save_fields() takes only the variation ID; the second argument
+			// WooCommerce passes is the loop index, which it does not use. Refs #417
+			add_action( 'woocommerce_save_product_variation', array($this,'qb_variation_data_save_fields'), 10, 1 );	
 		}
 	}
 	

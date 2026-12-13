@@ -400,7 +400,7 @@ jQuery(document).ready(function($){
 <?php elseif($MWQS_OF->get_license_status()=='Suspended'):?>
 <div class="qbd_input_license"><p><?php echo esc_html__('Your license key is <strong>suspended</strong>. Please either upgrade to a paid license by clicking the <strong>Upgrade Now</strong> button above, or enter a valid license key in order to continue.','mw_wc_qbo_sync');?></p>
 <?php else:?>
-<div class="qbd_input_license"><p><?php echo esc_html__('Please enter a valid license key to continue. <a href="https://myworks.software/integrations/sync-woocommerce-quickbooks-online?utm_source=plugin_link&utm_medium=link&utm_campaign=plugin_link">Need one? Sign up for an account here.</a>','mw_wc_qbo_sync');?></br></br></p>
+<div class="qbd_input_license"><p><?php echo esc_html__( 'Please enter a valid license key to continue.', 'mw_wc_qbo_sync' ); ?> <a target="_blank" rel="noopener" href="<?php echo esc_url( 'https://myworks.software/integrations/woocommerce-quickbooks-sync/?utm_source=wordpress-plugin&utm_medium=plugin&utm_campaign=myworks-woo-qbo&utm_content=connection-page' ); ?>"><?php echo esc_html__( 'Need one? Sign up for an account here.', 'mw_wc_qbo_sync' ); ?></a></br></br></p>
 <?php endif;?>
 
 <?php if($MWQS_OF->get_license_status()!='Active'):?>

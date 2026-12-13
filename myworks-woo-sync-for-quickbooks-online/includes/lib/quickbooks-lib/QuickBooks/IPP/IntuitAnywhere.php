@@ -100,7 +100,7 @@ class QuickBooks_IPP_IntuitAnywhere
 	 */
 	public function useDebugMode($true_or_false)
 	{
-		$this->_debug = (boolean) $true_or_false;
+		$this->_debug = (bool)$true_or_false;
 	}
 
 	/**
@@ -413,12 +413,11 @@ class QuickBooks_IPP_IntuitAnywhere
 		}
 		else
 		{
-			// Debug log (sanitized for security)
-			$sanitized_request = array();
-			foreach ($_REQUEST as $key => $value) {
-				$sanitized_request[sanitize_text_field($key)] = sanitize_text_field($value);
-			}
-			error_log(print_r($sanitized_request, true));
+			// MyWorks patch (Refs #419): the debug dump of $_REQUEST that used to be here
+			// wrote live OAuth credentials to the PHP error log - OAuth v2 'code' and 'state',
+			// OAuth v1 'oauth_token' and 'oauth_verifier'. sanitize_text_field() strips markup,
+			// it does not redact, so the values were logged verbatim.
+			// RE-APPLY THIS BLOCK AFTER ANY REFRESH OF THE VENDORED SDK.
 
 			if ($this->_oauth_version == self::OAUTH_V1 and
 				isset($_GET['oauth_token']))
@@ -484,6 +483,23 @@ class QuickBooks_IPP_IntuitAnywhere
 
 					curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
 					curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);   // Do not follow; security risk here
+
+					// Bound the OAuth callback too - it had no timeout, so a stalled
+					// token endpoint hung the connect page indefinitely. Refs #425.
+					curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, function_exists('mw_wc_qbo_sync_http_connecttimeout') ? mw_wc_qbo_sync_http_connecttimeout() : 5);
+					curl_setopt($ch, CURLOPT_TIMEOUT, function_exists('mw_wc_qbo_sync_http_timeout') ? mw_wc_qbo_sync_http_timeout() : 20);
+
+					// Windows PHP ships with no CA trust store, so TLS verification fails
+					// without an explicit bundle; use the one WordPress ships (see QuickBooks/HTTP.php).
+					if (PHP_OS_FAMILY === 'Windows' && defined('ABSPATH'))
+					{
+						$wp_ca_bundle = ABSPATH . WPINC . '/certificates/ca-bundle.crt';
+						if (is_readable($wp_ca_bundle))
+						{
+							curl_setopt($ch, CURLOPT_CAINFO, $wp_ca_bundle);
+						}
+					}
+
 					$retr = curl_exec($ch);
 					$info = curl_getinfo($ch);
 
@@ -574,16 +590,56 @@ class QuickBooks_IPP_IntuitAnywhere
 			$url = self::URL_DISCOVERY_SANDBOX;
 		}
 
+		// The OIDC discovery document is static configuration that changes maybe
+		// once a year, but we were re-fetching it on every connect - one more
+		// round trip to hang on when Intuit is down. Cache it for a day. Refs #425.
+		$transient_key = 'mw_wc_qbo_sync_oidc_discovery_' . ($sandbox ? 'sandbox' : 'production');
+		if (function_exists('get_transient'))
+		{
+			$cached = get_transient($transient_key);
+			if (is_array($cached) && !empty($cached))
+			{
+				return $cached;
+			}
+		}
+
 		// Make a request to the discovery URL
 		$ch = curl_init($url);
 		curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
 		curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);   // Do not follow; security risk here
+
+		// Without these an unreachable Intuit endpoint hangs the worker for the
+		// whole request - this call had no bound at all before #425.
+		curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, function_exists('mw_wc_qbo_sync_http_connecttimeout') ? mw_wc_qbo_sync_http_connecttimeout() : 5);
+		curl_setopt($ch, CURLOPT_TIMEOUT, function_exists('mw_wc_qbo_sync_http_timeout') ? mw_wc_qbo_sync_http_timeout() : 20);
+
+		// Windows PHP ships with no CA trust store, so TLS verification fails
+		// without an explicit bundle; use the one WordPress ships (see QuickBooks/HTTP.php).
+		if (PHP_OS_FAMILY === 'Windows' && defined('ABSPATH'))
+		{
+			$wp_ca_bundle = ABSPATH . WPINC . '/certificates/ca-bundle.crt';
+			if (is_readable($wp_ca_bundle))
+			{
+				curl_setopt($ch, CURLOPT_CAINFO, $wp_ca_bundle);
+			}
+		}
+
 		$retr = curl_exec($ch);
 		$info = curl_getinfo($ch);
+
+		if (function_exists('mw_wc_qbo_sync_note_curl_result'))
+		{
+			mw_wc_qbo_sync_note_curl_result('qbo', curl_errno($ch));
+		}
 
 		if ($info['http_code'] == 200)
 		{
 			$out = json_decode($retr, true);
+
+			if (is_array($out) && !empty($out) && function_exists('set_transient'))
+			{
+				set_transient($transient_key, $out, DAY_IN_SECONDS);
+			}
 
 			return $out;
 		}

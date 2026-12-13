@@ -124,6 +124,8 @@ class QuickBooks_IPP_IDS
 
 	const RESOURCE_DEPARTMENT = 'Department';
 
+	const RESOURCE_DIMENSION = 'Dimension';
+
 	const RESOURCE_DISCOUNT = 'Discount';
 
 	const RESOURCE_DOWNLOAD = 'Download';

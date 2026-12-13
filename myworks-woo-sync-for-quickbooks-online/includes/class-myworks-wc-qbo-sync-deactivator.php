@@ -74,6 +74,16 @@ class MyWorks_WC_QBO_Sync_Deactivator {
 		wp_clear_scheduled_hook('mw_qbo_sync_deposit_cron_hook');
 		wp_clear_scheduled_hook('mwqbosync_inventory_import_schedule_hook');
 		wp_clear_scheduled_hook('mwqbosync_pricing_import_schedule_hook');
+
+		# Clear Intercom integration cron hooks
+		if ( class_exists( 'MyWorks_WC_QBO_Sync_Intercom_Integration' ) ) {
+			MyWorks_WC_QBO_Sync_Intercom_Integration::deactivate();
+		}
+
+		# Clear Mixpanel integration cron hooks
+		if ( class_exists( 'MyWorks_WC_QBO_Sync_Mixpanel_Integration' ) ) {
+			MyWorks_WC_QBO_Sync_Mixpanel_Integration::deactivate();
+		}
 		
 		//01-08-2017
 		if(isset($_SESSION['mw_wc_qbo_sync_qbo_con_creds'])){

@@ -10,6 +10,10 @@ $variation = (isset($_GET['variation']))?true:false;
 global $wpdb;
 $wc_tot_tax_rates = (int) $wpdb->get_var("SELECT COUNT(*) FROM `".$wpdb->prefix."woocommerce_tax_rates` WHERE `tax_rate_id` >0 ");
 ?>
+<style>
+.wp-admin nav ul li { padding-left: 15px !important; padding-right: 15px !important; }
+.wp-admin nav ul { right: 10px !important; }
+</style>
 <nav class="mw-qbo-sync-grey">
 	<div class="nav-wrapper">
 		<a class="brand-logo left" href="javascript:void(0)">
@@ -46,12 +50,9 @@ $wc_tot_tax_rates = (int) $wpdb->get_var("SELECT COUNT(*) FROM `".$wpdb->prefix.
 			<?php endif;?>
 			<?php endif;?>
 			
-			<?php $discount_disabled = true;?>
-			<?php if(!$discount_disabled && !$MSQS_QL->is_plg_lc_p_l() && !$MSQS_QL->get_qbo_company_setting('is_discount_allowed')):?>
-			<li class="cou-icon <?php if($tab=='coupon-code') echo esc_attr('active') ?>">
-				<a href="<?php echo esc_url(admin_url('admin.php?page=myworks-wc-qbo-map&tab=coupon-code')) ?>">Coupon Code</a>
+			<li class="cou-icon <?php if($tab=='coupons') echo esc_attr('active') ?>">
+				<a href="<?php echo esc_url(admin_url('admin.php?page=myworks-wc-qbo-map&tab=coupons')) ?>">Coupons</a>
 			</li>
-			<?php endif;?>
 			
 			<?php if(!$MSQS_QL->is_plg_lc_p_l() && !$MSQS_QL->get_qbo_company_setting('is_shipping_allowed')):?>
 			<li class="ship-icon <?php if($tab=='shipping-method') echo esc_attr('active') ?>">
@@ -59,6 +60,10 @@ $wc_tot_tax_rates = (int) $wpdb->get_var("SELECT COUNT(*) FROM `".$wpdb->prefix.
 			</li>
 			<?php endif;?>
 			
+			<li class="rules-icon <?php if($tab=='rules') echo esc_attr('active') ?>">
+				<a href="<?php echo esc_url(admin_url('admin.php?page=myworks-wc-qbo-map&tab=rules')) ?>">Rules</a>
+			</li>
+
 			<?php if($MSQS_QL->is_plugin_active('myworks-qbo-sync-custom-field-mapping') && $MSQS_QL->check_sh_cfm_hash()):?>
 			<li class="cf-icon <?php if($tab=='custom-fields') echo esc_attr('active') ?>">
 				<a href="<?php echo esc_url(admin_url('admin.php?page=myworks-wc-qbo-map&tab=custom-fields')) ?>">Custom Fields</a>

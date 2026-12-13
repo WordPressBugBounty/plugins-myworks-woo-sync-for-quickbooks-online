@@ -2,11 +2,6 @@
 if ( ! defined( 'ABSPATH' ) )
      exit;
 
-// Security: Check user capabilities
-if ( ! current_user_can( 'manage_woocommerce' ) ) {
-    wp_die( esc_html__( 'You do not have sufficient permissions to access this page.' ) );
-}
-
 // Security: Validate required globals exist
 if ( ! isset( $MWQS_OF ) || ! isset( $MSQS_QL ) || ! isset( $wpdb ) ) {
     wp_die( esc_html__( 'Required components are not available.' ) );

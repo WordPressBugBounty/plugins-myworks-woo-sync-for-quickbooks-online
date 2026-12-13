@@ -20,7 +20,14 @@ if($MSQS_QL->use_new_qbo_local_data('taxcode') && $MSQS_QL->get_option('mw_wc_qb
 	update_option('mw_wc_qbo_sync_app_setting_qbo_taxcodes_data_fetched','true',false);
 }
 
-if (! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_map_wc_qbo_tax', 'map_wc_qbo_tax' ) && current_user_can( 'manage_options' ) ) {
+if (! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_map_wc_qbo_tax', 'map_wc_qbo_tax' ) ) {
+	# A nonce proves intent, not authorization, and every page of this plugin is
+	# registered with the 'read' capability - so any logged-in user can reach this
+	# form. Require the WooCommerce capability before mutating anything. Refs #414
+	if ( ! current_user_can( 'manage_woocommerce' ) ) {
+		wp_die( esc_html__( 'You do not have permission to change these mappings.', 'mw_wc_qbo_sync' ), '', array( 'response' => 403 ) );
+	}
+
 	$item_ids = array();
 	$item_ids_combo = array();
 	//$MSQS_QL->_p($_POST);die;
@@ -108,6 +115,10 @@ if (! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_map_wc_qbo_ta
 		$is_tax_saved = true;
 	}
 	if($is_tax_saved){
+		// Track Mixpanel event
+		if ( class_exists( 'MyWorks_WC_QBO_Sync_Mixpanel_Integration' ) ) {
+			MyWorks_WC_QBO_Sync_Mixpanel_Integration::track_event( 'Map: Saved', array( 'map_type' => 'tax-class' ) );
+		}
 		$MSQS_QL->set_session_val('map_page_update_message',__('Tax rates mapped successfully.','mw_wc_qbo_sync'));
 	}
 	
@@ -180,22 +191,23 @@ if (strpos($wtr_t_safe, $wpdb->prefix) !== 0 || strpos($wtr_lt_safe, $wpdb->pref
 	
 	if ($whr !== '') {
 		$total_records_query = "SELECT COUNT(*) FROM `{$wtr_t_safe}` tr {$join} WHERE tr.`tax_rate_id` > 0 {$whr}";
-		$tax_query = "SELECT tr.* , trl.location_code FROM `{$wtr_t_safe}` tr {$join} WHERE tr.`tax_rate_id` > 0 {$whr} ORDER BY tr.`tax_rate_class` ASC LIMIT %d, %d"; // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+		$tax_query = "SELECT tr.* , trl.location_code FROM `{$wtr_t_safe}` tr {$join} WHERE tr.`tax_rate_id` > 0 {$whr} ORDER BY tr.`tax_rate_class` ASC"; // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
 	} else {
 		$total_records_query = "SELECT COUNT(*) FROM `{$wtr_t_safe}` WHERE `tax_rate_id` > 0";
-		$tax_query = "SELECT tr.* , trl.location_code FROM `{$wtr_t_safe}` tr {$join} WHERE tr.`tax_rate_id` > 0 ORDER BY tr.`tax_rate_class` ASC LIMIT %d, %d"; // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+		$tax_query = "SELECT tr.* , trl.location_code FROM `{$wtr_t_safe}` tr {$join} WHERE tr.`tax_rate_id` > 0 ORDER BY tr.`tax_rate_class` ASC"; // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
 	}
 	
 	// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Query safely constructed with validated table names
 	$total_records = $wpdb->get_var($total_records_query);
 	$offset = $MSQS_QL->get_offset($MSQS_QL->get_page_var(),$items_per_page);
 	
-	if ($whr !== '') {
-		$wc_tax_rates = $MSQS_QL->get_data($tax_query); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
-	} else {
-		$prepared_tax_query = $wpdb->prepare($tax_query, $offset, $items_per_page); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
-		$wc_tax_rates = $MSQS_QL->get_data($prepared_tax_query);
-	}
+	// Prepare the LIMIT clause on its own and append it. The search branch used to hand
+	// get_data() a query still containing the literal "LIMIT %d, %d", which is a MySQL
+	// syntax error - searching this screen returned nothing. Re-preparing the whole query
+	// is not an option either: $whr has already been through $wpdb->prepare(), so a second
+	// pass would mangle the LIKE wildcards in the search term. Refs #417
+	$tax_query .= $wpdb->prepare(' LIMIT %d, %d', $offset, $items_per_page);
+	$wc_tax_rates = $MSQS_QL->get_data($tax_query); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
 }
 
 $pagination_links = $MSQS_QL->get_paginate_links($total_records,$items_per_page);

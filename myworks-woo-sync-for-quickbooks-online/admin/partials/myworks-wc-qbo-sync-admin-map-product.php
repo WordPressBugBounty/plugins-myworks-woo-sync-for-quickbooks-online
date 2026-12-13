@@ -21,6 +21,12 @@ function validate_table_name($table_name, $wpdb) {
 	}
 }
 
+$is_ies_company    = $MSQS_QL->is_ies_company();
+$track_departments = (bool) $MSQS_QL->get_qbo_company_setting('TrackDepartments');
+if($is_ies_company && empty(get_option('mw_wc_qbo_sync_app_data_ies_dimensions'))){
+	update_option('mw_wc_qbo_sync_app_setting_qbo_dimensions_data_fetched', '', false);
+}
+
 # New
 if($MSQS_QL->use_new_qbo_local_data('class') && $MSQS_QL->get_option('mw_wc_qbo_sync_app_setting_qbo_classes_data_fetched') != 'true'){
 	# Fetch and save new QBO classes into DB
@@ -28,7 +34,26 @@ if($MSQS_QL->use_new_qbo_local_data('class') && $MSQS_QL->get_option('mw_wc_qbo_
 	update_option('mw_wc_qbo_sync_app_setting_qbo_classes_data_fetched','true',false);
 }
 
+# New - Dimensions
+if($MSQS_QL->use_new_qbo_local_data('dimension') && get_option('mw_wc_qbo_sync_app_setting_qbo_dimensions_data_fetched') != 'true'){
+	$MSQS_QL->save_all_dimensions();
+	update_option('mw_wc_qbo_sync_app_setting_qbo_dimensions_data_fetched','true',false);
+}
+
+# Departments (Plus/Advanced Locations)
+if ($track_departments && $MSQS_QL->use_new_qbo_local_data('department') && get_option('mw_wc_qbo_sync_app_setting_qbo_departments_data_fetched') != 'true') {
+	$MSQS_QL->save_all_departments();
+	update_option('mw_wc_qbo_sync_app_setting_qbo_departments_data_fetched', 'true', false);
+}
+
 if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_map_wc_qbo_product', 'map_wc_qbo_product' ) ) {
+	# A nonce proves intent, not authorization, and every page of this plugin is
+	# registered with the 'read' capability - so any logged-in user can reach this
+	# form. Require the WooCommerce capability before mutating anything. Refs #414
+	if ( ! current_user_can( 'manage_woocommerce' ) ) {
+		wp_die( esc_html__( 'You do not have permission to change these mappings.', 'mw_wc_qbo_sync' ), '', array( 'response' => 403 ) );
+	}
+
 	$item_ids = array();
 	foreach ($_POST as $key=>$value){
 		if ($MSQS_QL->start_with($key, "map_product_")){
@@ -44,16 +69,42 @@ if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_map_wc_qbo_p
 	
 	if(count($item_ids)){
 		foreach ($item_ids as $key=>$value){
-			$save_data = array();			
+			$save_data = array();
 			$save_data['quickbook_product_id'] = $value;
-			$save_data['class_id'] = (isset($_POST['class_map_product_'.$key]))?sanitize_text_field($_POST['class_map_product_'.$key]):'';			
-			
+			# Only write the columns this screen actually rendered. The Class and Dimension
+			# controls are conditional, and a hidden page that posts nothing used to store an
+			# empty string here, wiping an existing mapping. The render side emits the markers
+			# below so the save knows which columns were on the form; a rendered-but-cleared
+			# control still writes '' as intended. Refs #419
+			if(isset($_POST['mw_map_has_class_col'])){
+				$save_data['class_id'] = (isset($_POST['class_map_product_'.$key]))?sanitize_text_field( wp_unslash( $_POST['class_map_product_'.$key] ) ):'';
+			}
+
+			// Dimension is a multi-select - one def_id:val_id per dimension definition,
+			// posted as an array and persisted as a comma-separated string in dimension_ids.
+			if(isset($_POST['mw_map_has_dimension_col'])){
+				// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- sanitised on the following line / at point of use; the sniff only sees the access statement
+				$dim_vals = isset($_POST['dimension_map_product_'.$key]) ? (array) wp_unslash( $_POST['dimension_map_product_'.$key] ) : array();
+				$dim_vals = array_filter(array_map('sanitize_text_field', $dim_vals));
+				$save_data['dimension_ids'] = implode(',', $dim_vals);
+			}
+
 			if($MSQS_QL->get_field_by_val($table,'id','wc_product_id',$key)){
 				$wpdb->update($table,$save_data,array('wc_product_id'=>$key),'',array('%d'));
 			}else{
 				$save_data['wc_product_id'] = $key;
+				# class_id is NOT NULL with no default, so a new row must supply it even when the
+				# Class column was not on the form - omitting it fails under STRICT_TRANS_TABLES.
+				# Only new rows need this; an update still leaves un-rendered columns untouched.
+				if(!isset($save_data['class_id'])){
+					$save_data['class_id'] = '';
+				}
 				$wpdb->insert($table, $save_data);
 			}
+		}
+		// Track Mixpanel event
+		if ( class_exists( 'MyWorks_WC_QBO_Sync_Mixpanel_Integration' ) ) {
+			MyWorks_WC_QBO_Sync_Mixpanel_Integration::track_event( 'Map: Saved', array( 'map_type' => 'product' ) );
 		}
 		$MSQS_QL->set_session_val('map_page_update_message',__('Products mapped successfully.','mw_wc_qbo_sync'));
 	}
@@ -61,7 +112,9 @@ if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_map_wc_qbo_p
 	// Use esc_sql for table name to prevent SQL injection
 	$table_name = esc_sql($table);
 	// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name safely escaped with esc_sql()
-	$wpdb->query($wpdb->prepare("DELETE FROM `{$table_name}` WHERE `quickbook_product_id` = %d", 0));
+	// Only purge rows where every mapping field is empty — keep rows that only carry a Class or Dimension mapping.
+	// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- table name is a $wpdb->prefix concatenation, not user input; values are prepared
+	$wpdb->query($wpdb->prepare("DELETE FROM `{$table_name}` WHERE `quickbook_product_id` = %d AND (`class_id` IS NULL OR `class_id` = %s) AND (`dimension_ids` IS NULL OR `dimension_ids` = %s)", 0, '', ''));
 	$MSQS_QL->redirect($page_url);
 }
 
@@ -90,9 +143,17 @@ if(!$MSQS_QL->option_checked('mw_wc_qbo_sync_select2_ajax')){
 	$qbo_product_options.= $MSQS_QL->get_product_dropdown_list('',false,true);
 }
 
-$qbo_class_options_value = $MSQS_QL->get_class_dropdown_list();
+
+$qbo_class_options_value = (!$is_ies_company) ? $MSQS_QL->get_class_dropdown_list() : '';
 $qbo_class_options = '<option value=""></option>';
 $qbo_class_options.= $qbo_class_options_value;
+
+$qbo_dimension_options_value = $is_ies_company ? (string) $MSQS_QL->get_dimension_dropdown_list() : '';
+if ($qbo_dimension_options_value === '' && $track_departments) {
+	$qbo_dimension_options_value = (string) $MSQS_QL->get_department_dropdown_list();
+}
+$qbo_dimension_options = '<option value=""></option>';
+$qbo_dimension_options.= $qbo_dimension_options_value;
 
 $selected_options_script = '';
 
@@ -100,6 +161,13 @@ $wc_p_types = wc_get_product_types();
 ?>
 <?php require_once plugin_dir_path( __FILE__ ) . 'myworks-wc-qbo-sync-admin-map-nav.php' ?>
 
+<style>
+.map-product-responsive .myworks-wc-qbo-sync-table-responsive{overflow-x:auto!important;overflow-y:visible!important;}
+.map-product-responsive .myworks-wc-qbo-sync-table-responsive .select2-container{width:100%!important;float:none!important;display:block!important;}
+.map-product-responsive .myworks-wc-qbo-sync-table-responsive select{width:100%!important;float:none!important;}
+.select2-container--open{min-width:230px!important;}
+.select2-container--open .select2-dropdown{min-width:230px!important;}
+</style>
 <div class="container map-product-responsive">
 	<div class="page_title"><h4><?php esc_html_e( 'Product Mappings', 'mw_wc_qbo_sync' );?></h4></div>
 	<div class="mw_wc_filter">
@@ -147,24 +215,35 @@ $wc_p_types = wc_get_product_types();
 				<form method="POST" class="col s12 m12 l12" action="<?php echo esc_url($page_url);?>">
 					<div class="row">
 						<div class="col s12 m12 l12">
-							<div class="myworks-wc-qbo-sync-table-responsive">
-								<table class="mw-qbo-sync-settings-table menu-blue-bg menu-bg-a new-table" width="100%">
+							<div class="myworks-wc-qbo-sync-table-responsive" style="overflow-x:auto;overflow-y:visible;">
+								<table class="mw-qbo-sync-settings-table menu-blue-bg menu-bg-a new-table" width="100%" style="table-layout:fixed;min-width:700px;">
 									<thead>
 										<tr>
-											<th width="5%">&nbsp; ID</th>
-											<th width="35%">
-												WooCommerce Product								    	
+											<th width="4%">&nbsp; ID</th>
+											<th width="26%">
+												WooCommerce Product
 											</th>
-											<th width="10%">
-												SKU								    	
+											<th width="8%">
+												SKU
 											</th>
-											<th width="10%">Type</th>
-											<th width="<?php echo !empty($qbo_class_options_value)?'20%':'40%' ?>">
-												QuickBooks Product								    	
+											<th width="7%">Type</th>
+											<th width="<?php
+												if(!empty($qbo_class_options_value)){
+													echo '20%';
+												} else {
+													echo '30%';
+												}
+											?>">
+												QuickBooks Product
 											</th>
 											<?php if(!empty($qbo_class_options_value)){ ?>
-											<th width="20%">
+											<th width="18%">
 												QuickBooks Class
+											</th>
+											<?php } ?>
+											<?php if(!empty($qbo_dimension_options_value)){ ?>
+											<th width="<?php echo !empty($qbo_class_options_value)?'17%':'25%' ?>">
+												QuickBooks Dimension
 											</th>
 											<?php } ?>
 											</tr>
@@ -173,21 +252,21 @@ $wc_p_types = wc_get_product_types();
 									<?php foreach($wc_product_list as $p_val):?>
 									<tr>
 										<td><?php echo esc_html($p_val['ID'] ?? '')?></td>
-										<td>
-										<b><a href="<?php echo esc_url(admin_url('post.php?action=edit&post=').$p_val['ID']) ?>" target="_blank"><?php esc_html_e( $p_val['name'], 'mw_wc_qbo_sync' );?></b>
-										</a>					
+										<td style="max-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+										<b><a href="<?php echo esc_url(admin_url('post.php?action=edit&post=').$p_val['ID']) ?>" target="_blank" title="<?php echo esc_attr($p_val['name']); ?>"><?php esc_html_e( $p_val['name'], 'mw_wc_qbo_sync' );?></b>
+										</a>
 										</td>
-										<td><?php echo esc_html($p_val['sku'] ?? '')?></td>
-										<td><?php echo esc_html($p_val['wc_product_type'] ?? '');?></td>
-										<td>										
-											
+										<td style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><?php echo esc_html($p_val['sku'] ?? '')?></td>
+										<td style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><?php echo esc_html($p_val['wc_product_type'] ?? '');?></td>
+										<td style="overflow:visible;">
+
 											<?php
 											$dd_options = '<option value=""></option>';
 											$dd_ext_class = '';
 											if($MSQS_QL->option_checked('mw_wc_qbo_sync_select2_ajax')){
 												$dd_ext_class = 'mwqs_dynamic_select';
 												if((int) $p_val['quickbook_product_id']){												
-													$dd_options = '<option value="'.esc_attr($p_val['quickbook_product_id']).'">'.$MSQS_QL->escape(stripslashes($p_val['qp_name'])).'</option>';
+													$dd_options = '<option value="'.esc_attr($p_val['quickbook_product_id']).'">'.esc_html(stripslashes($p_val['qp_name'])).'</option>';
 												}
 											}else{
 												$dd_options.=$qbo_product_options;
@@ -197,21 +276,34 @@ $wc_p_types = wc_get_product_types();
 											}																		
 											?>
 											
-											<select class="mw_wc_qbo_sync_select2 <?php echo esc_attr($dd_ext_class);?>" name="map_product_<?php echo esc_attr($p_val['ID'])?>" id="map_product_<?php echo esc_attr($p_val['ID'])?>">
+											<select class="mw_wc_qbo_sync_select2 <?php echo esc_attr($dd_ext_class);?>" name="map_product_<?php echo esc_attr($p_val['ID'])?>" id="map_product_<?php echo esc_attr($p_val['ID'])?>" style="width:100%;float:none;">
 												<?php echo wp_kses($dd_options, array('option' => array('value' => array(), 'selected' => array()))); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
 											</select>
 											
 										</td>
 										<?php if(!empty($qbo_class_options_value)){ ?>
 										<td>
-											<select class="mw_wc_qbo_sync_select2" name="class_map_product_<?php echo esc_attr($p_val['ID'])?>" id="class_map_product_<?php echo esc_attr($p_val['ID'])?>">
-												<?php echo wp_kses($qbo_class_options, array('option' => array('value' => array(), 'selected' => array()))); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
+											<select class="mw_wc_qbo_sync_select2" name="class_map_product_<?php echo esc_attr($p_val['ID'])?>" id="class_map_product_<?php echo esc_attr($p_val['ID'])?>" style="width:100%;float:none;">
+												<?php echo wp_kses($qbo_class_options, array('option' => array('value' => array(), 'selected' => array()), 'optgroup' => array('label' => array()))); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
 											</select>
 											<?php 
 											if(!empty($p_val['class_id'])){
 												$selected_options_script.='jQuery(\'#class_map_product_'.$p_val['ID'].'\').val(\''.$p_val['class_id'].'\');';
 											}
 											?>	
+										</td>
+										<?php } ?>
+										<?php if(!empty($qbo_dimension_options_value)){ ?>
+										<td>
+											<select multiple="multiple" class="mw_wc_qbo_sync_select2" name="dimension_map_product_<?php echo esc_attr($p_val['ID'])?>[]" id="dimension_map_product_<?php echo esc_attr($p_val['ID'])?>" style="width:100%;float:none;">
+												<?php echo wp_kses($qbo_dimension_options, array('option' => array('value' => array(), 'selected' => array()), 'optgroup' => array('label' => array()))); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
+											</select>
+											<?php
+											if(!empty($p_val['dimension_id'])){
+												$_dim_vals_json = wp_json_encode(array_values(array_filter(array_map('trim', explode(',', $p_val['dimension_id'])))));
+												$selected_options_script.='jQuery(\'#dimension_map_product_'.$p_val['ID'].'\').val('.$_dim_vals_json.').trigger(\'change\');';
+											}
+											?>
 										</td>
 										<?php } ?>
 									</tr>
@@ -223,6 +315,9 @@ $wc_p_types = wc_get_product_types();
 					</div>
 					<div class="row">
 						<?php wp_nonce_field( 'myworks_wc_qbo_sync_map_wc_qbo_product', 'map_wc_qbo_product' ); ?>
+						<?php // Tell the save handler which conditional columns were on this form. Refs #419 ?>
+						<?php if(!empty($qbo_class_options_value)){ ?><input type="hidden" name="mw_map_has_class_col" value="1" /><?php } ?>
+						<?php if(!empty($qbo_dimension_options_value)){ ?><input type="hidden" name="mw_map_has_dimension_col" value="1" /><?php } ?>
 						<div class="input-field col s12 m6 l4">
 							<button class="waves-effect waves-light btn save-btn mw-qbo-sync-green">Save</button>
 						</div>
@@ -230,7 +325,7 @@ $wc_p_types = wc_get_product_types();
 				</form>
 				
 				<br />
-				<div class="col col-m">
+				<div class="col col-m" style="display: none;">
 				<h5><?php esc_html_e( 'Clear All Products Mappings', 'mw_wc_qbo_sync' );?></h5>
 				<?php wp_nonce_field( 'myworks_wc_qbo_sync_clear_all_mappings_products', 'clear_all_mappings_products' ); ?>
 				<button id="mwqs_capm_btn"><?php esc_html_e( 'Clear Mappings', 'mw_wc_qbo_sync' );?></button>
@@ -288,7 +383,7 @@ $wc_p_types = wc_get_product_types();
 			
 			if(pam_wf!='' && pam_qf!=''){
 				$('#pam_wqf_e_msg').html('');
-				if(confirm('<?php echo esc_html__('This will override any previous product mappings, and scan your WooCommerce & QuickBooks Online products by selected fields to automatically match them for you.', 'mw_wc_qbo_sync')?>')){
+				if(confirm('<?php echo esc_html__('This will override any previous product mappings, scan your WooCommerce and QuickBooks Online products by selected fields to automatically match them for you.', 'mw_wc_qbo_sync')?>')){
 					var data = {
 						"action": 'mw_wc_qbo_sync_automap_products_wf_qf',
 						"automap_products_wf_qf": jQuery('#automap_products_wf_qf').val(),
@@ -309,7 +404,7 @@ $wc_p_types = wc_get_product_types();
 					   success: function(result){
 						   if(result!=0 && result!=''){							
 							jQuery('#mwqs_automap_products_msg').html(result);							
-							window.location='<?php echo esc_url(admin_url($page_url))?>';
+							window.location='<?php echo esc_url_raw(admin_url($page_url))?>';
 						   }else{
 							 jQuery('#mwqs_automap_products_msg').html('Automap was timed out and could not fully complete. Please try again');					
 						   }				  
@@ -325,9 +420,13 @@ $wc_p_types = wc_get_product_types();
 			}
 		});
 		
-		<?php if($js_section=false):?>
+		<?php // Intentionally hidden. Was `if($js_section=false)` - an assignment, not a comparison, so it
+		// always evaluated false and PHPCS flagged Generic.CodeAnalysis.AssignmentInCondition.
+		// Kept as an explicit `false` so the markup stays available to re-enable rather than
+		// being deleted. Refs #419 ?>
+		<?php if(false):?>
 		$('#mwqs_automap_products').click(function(){
-			if(confirm('<?php echo esc_html__('This will override any previous product mappings, and scan your WooCommerce & QuickBooks Online products by SKU to automatically match them for you.', 'mw_wc_qbo_sync')?>')){
+			if(confirm('<?php echo esc_html__('This will override any previous product mappings, scan your WooCommerce and QuickBooks Online products by SKU to automatically match them for you.', 'mw_wc_qbo_sync')?>')){
 				jQuery('#mwqs_automap_products_msg').html('');
 				jQuery('#mwqs_automap_products_msg_by_name').html('');
 				var data = {
@@ -349,7 +448,7 @@ $wc_p_types = wc_get_product_types();
 						jQuery('#mwqs_automap_products_msg').html(result);
 						//alert('Success!');
 						//location.reload();
-						window.location='<?php echo esc_url(admin_url($page_url))?>';
+						window.location='<?php echo esc_url_raw(admin_url($page_url))?>';
 					   }else{
 						 jQuery('#mwqs_automap_products_msg').html('Error!');
 						 //alert('Error!');			 
@@ -364,7 +463,7 @@ $wc_p_types = wc_get_product_types();
 		});
 		
 		$('#mwqs_automap_products_by_name').click(function(){
-			if(confirm('<?php echo esc_html__('This will override any previous product mappings, and scan your WooCommerce & QuickBooks Online products by name to automatically match them for you.', 'mw_wc_qbo_sync')?>')){
+			if(confirm('<?php echo esc_html__('This will override any previous product mappings, scan your WooCommerce and QuickBooks Online products by name to automatically match them for you.', 'mw_wc_qbo_sync')?>')){
 				jQuery('#mwqs_automap_products_msg_by_name').html('');
 				jQuery('#mwqs_automap_products_msg').html('');
 				var data = {
@@ -386,7 +485,7 @@ $wc_p_types = wc_get_product_types();
 						jQuery('#mwqs_automap_products_msg_by_name').html(result);
 						//alert('Success!');
 						//location.reload();
-						window.location='<?php echo esc_url(admin_url($page_url))?>';
+						window.location='<?php echo esc_url_raw(admin_url($page_url))?>';
 					   }else{
 						 jQuery('#mwqs_automap_products_msg_by_name').html('Error!');
 						 //alert('Error!');			 
@@ -420,7 +519,7 @@ $wc_p_types = wc_get_product_types();
 					   if(result!=0 && result!=''){
 						 //alert('Success');
 						 jQuery('#mwqs_capm_msg').html('Success!');
-						 window.location='<?php echo esc_url(admin_url($page_url))?>';
+						 window.location='<?php echo esc_url_raw(admin_url($page_url))?>';
 					   }else{
 						 //alert('Error!');
 						jQuery('#mwqs_capm_msg').html('Error!');
@@ -433,13 +532,6 @@ $wc_p_types = wc_get_product_types();
 				});
 			}
 		});
-		
-		$('#mwqs_refresh_data_from_qbo').click(function(event){
-			if(!confirm('<?php echo esc_html__('Are you sure, you want to refresh data from QuickBooks?','mw_wc_qbo_sync')?>')){
-				event.preventDefault();
-			}
-		});
-		
 		
 	});
  </script>

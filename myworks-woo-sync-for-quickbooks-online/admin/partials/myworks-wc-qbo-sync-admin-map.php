@@ -45,12 +45,10 @@ if($tab=='customer' && !$MSQS_QL->is_plugin_active('customer-custom-post-type-ma
 	if(!$MSQS_QL->is_plg_lc_p_l() && !$MSQS_QL->get_qbo_company_setting('is_shipping_allowed')){
 		require_once plugin_dir_path( __FILE__ ) . 'myworks-wc-qbo-sync-admin-map-shipping-method.php';
 	}	 
-}elseif($tab=='coupon-code'){
-	/*
-	if(!$MSQS_QL->get_qbo_company_setting('is_discount_allowed')){
-		require_once plugin_dir_path( __FILE__ ) . 'myworks-wc-qbo-sync-admin-map-coupon-code.php';
-	}
-	*/
+}elseif($tab=='coupons'){
+	require_once plugin_dir_path( __FILE__ ) . 'myworks-wc-qbo-sync-admin-map-coupon-code.php';
+}elseif($tab=='rules'){
+	require_once plugin_dir_path( __FILE__ ) . 'myworks-wc-qbo-sync-admin-map-rules.php';
 }elseif($tab=='vendor'){
 	require_once plugin_dir_path( __FILE__ ) . 'myworks-wc-qbo-sync-admin-map-vendor.php';
 }else{
@@ -68,4 +66,9 @@ if($tab=='customer' && !$MSQS_QL->is_plugin_active('customer-custom-post-type-ma
 if($save_status = $MSQS_QL->get_session_val('map_page_update_message','',true)){
 	$save_status = ($save_status!='')?$save_status:'error';
 	MyWorks_WC_QBO_Sync_Admin::set_setting_alert($save_status);
+}
+
+// Track Mixpanel event
+if ( class_exists( 'MyWorks_WC_QBO_Sync_Mixpanel_Integration' ) ) {
+	MyWorks_WC_QBO_Sync_Mixpanel_Integration::track_event( 'Map: Viewed', array( 'map_type' => ! empty( $tab ) ? $tab : 'dashboard' ) );
 }

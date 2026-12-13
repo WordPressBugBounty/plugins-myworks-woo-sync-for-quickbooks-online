@@ -72,10 +72,115 @@ class MyWorks_WC_QBO_Sync {
 		$this->version = '';
 
 		$this->load_dependencies();
+		$this->check_and_update_database();
 		$this->set_locale();
 		$this->define_admin_hooks();
 		$this->define_public_hooks();
+		$this->init_pulse_integration();
+		$this->init_intercom_integration();
+		$this->init_mixpanel_integration();
 
+	}
+
+	/**
+	 * Initialize Pulse integration for centralized logging
+	 *
+	 * @since 3.0.4
+	 * @access private
+	 */
+	private function init_pulse_integration() {
+		MyWorks_WC_QBO_Sync_Pulse_Integration::init();
+	}
+
+	/**
+	 * Initialize Intercom integration for customer support
+	 *
+	 * @since 3.0.4
+	 * @access private
+	 */
+	private function init_intercom_integration() {
+		MyWorks_WC_QBO_Sync_Intercom_Integration::init();
+	}
+
+	/**
+	 * Initialize Mixpanel integration for analytics
+	 *
+	 * @since 3.0.4
+	 * @access private
+	 */
+	private function init_mixpanel_integration() {
+		MyWorks_WC_QBO_Sync_Mixpanel_Integration::init();
+	}
+
+	/**
+	 * Check and update database schema if needed
+	 * Adds dimension_id columns to mapping tables if they don't exist
+	 *
+	 * @since    1.0.0
+	 * @access   private
+	 */
+	private function check_and_update_database() {
+		// Check if we need to run the database update
+		// Use a transient to avoid checking on every page load
+		$db_checked = get_transient('mw_wc_qbo_sync_dimension_columns_checked');
+
+		if (!$db_checked) {
+			// Require the activator class
+			require_once plugin_dir_path(dirname(__FILE__)) . 'includes/class-myworks-wc-qbo-sync-activator.php';
+
+			// Add dimension columns if missing
+			MyWorks_WC_QBO_Sync_Activator::add_dimension_columns_if_missing();
+
+			// Set transient for 1 week to avoid checking on every load
+			set_transient('mw_wc_qbo_sync_dimension_columns_checked', true, WEEK_IN_SECONDS);
+		}
+
+		// Rules table is on a separate transient so the v3.0.4 upgrade runs once
+		// on installs whose dimension-check transient was already set.
+		if (!get_transient('mw_wc_qbo_sync_rules_table_checked')) {
+			require_once plugin_dir_path(dirname(__FILE__)) . 'includes/class-myworks-wc-qbo-sync-activator.php';
+			MyWorks_WC_QBO_Sync_Activator::create_line_item_rules_map_table_if_missing();
+			set_transient('mw_wc_qbo_sync_rules_table_checked', true, WEEK_IN_SECONDS);
+		}
+
+		// Split the rules table's overloaded dimension_id into a dedicated
+		// location_id column (Departments). Custom Dimensions never belonged on
+		// rules — only Departments do (header-level rollup).
+		if (!get_transient('mw_wc_qbo_sync_rules_location_column_checked')) {
+			require_once plugin_dir_path(dirname(__FILE__)) . 'includes/class-myworks-wc-qbo-sync-activator.php';
+			MyWorks_WC_QBO_Sync_Activator::add_rules_location_column_if_missing();
+			set_transient('mw_wc_qbo_sync_rules_location_column_checked', true, WEEK_IN_SECONDS);
+		}
+
+		// Rename pair tables' `dimension_id` (singular) → `dimension_ids` (plural) to
+		// reflect multi-value semantics — multi-select on Map → Product / Variation /
+		// Shipping Method / Coupon Code supports one combo per dimension definition,
+		// joined by commas in this column. Transient is v2 because the table list
+		// expanded after the initial deploy (shipping_product_map + promo_code_product_map added).
+		if (!get_transient('mw_wc_qbo_sync_dimension_ids_rename_v2_checked')) {
+			require_once plugin_dir_path(dirname(__FILE__)) . 'includes/class-myworks-wc-qbo-sync-activator.php';
+			MyWorks_WC_QBO_Sync_Activator::rename_dimension_id_to_dimension_ids_if_needed();
+			set_transient('mw_wc_qbo_sync_dimension_ids_rename_v2_checked', true, WEEK_IN_SECONDS);
+		}
+
+		// Rules table: rename the vestigial `dimension_id` column to `dimension_ids` so it
+		// can hold multi-value Custom Dimension combos for the Map → Rules Dimension column.
+		if (!get_transient('mw_wc_qbo_sync_rules_dimension_ids_rename_checked')) {
+			require_once plugin_dir_path(dirname(__FILE__)) . 'includes/class-myworks-wc-qbo-sync-activator.php';
+			MyWorks_WC_QBO_Sync_Activator::rename_rules_dimension_id_to_dimension_ids_if_needed();
+			set_transient('mw_wc_qbo_sync_rules_dimension_ids_rename_checked', true, WEEK_IN_SECONDS);
+		}
+
+		// Log table: index `added_date`. save_log() prunes on it on every write and the
+		// daily Mixpanel summary filters on it, so without the index both full-scan.
+		// On failure back off for an hour rather than a week, so a transient DB error
+		// doesn't leave the index missing for days -- but still set a transient, so a
+		// persistently failing ALTER can't re-run on every single request.
+		if (!get_transient('mw_wc_qbo_sync_log_added_date_index_checked')) {
+			require_once plugin_dir_path(dirname(__FILE__)) . 'includes/class-myworks-wc-qbo-sync-activator.php';
+			$mw_wc_qbo_sync_log_index_ok = MyWorks_WC_QBO_Sync_Activator::add_log_added_date_index_if_missing();
+			set_transient('mw_wc_qbo_sync_log_added_date_index_checked', true, $mw_wc_qbo_sync_log_index_ok ? WEEK_IN_SECONDS : HOUR_IN_SECONDS);
+		}
 	}
 
 	/**
@@ -95,7 +200,13 @@ class MyWorks_WC_QBO_Sync {
 	 * @access   private
 	 */
 	private function load_dependencies() {
-		
+
+		/**
+		 * Outbound-call timeouts and the QBO/Dash circuit breaker. Loaded first:
+		 * the qb lib below reaches for these on its very first request. Refs #425.
+		 */
+		require_once plugin_dir_path( dirname( __FILE__ ) ) . 'includes/myworks-wc-qbo-sync-http-guard.php';
+
 		/**
 		 * The class responsible for defining all qb lib functions.
 		 */
@@ -129,6 +240,25 @@ class MyWorks_WC_QBO_Sync {
 		 * side of the site.
 		 */
 		require_once plugin_dir_path( dirname( __FILE__ ) ) . 'public/class-myworks-wc-qbo-sync-public.php';
+
+		/**
+		 * The class responsible for Pulse integration - centralized log sync
+		 *
+		 * @since 3.0.4
+		 */
+		require_once plugin_dir_path( dirname( __FILE__ ) ) . 'includes/class-myworks-wc-qbo-sync-pulse-integration.php';
+
+		/**
+		 * The class responsible for Intercom integration
+		 * @since 3.0.4
+		 */
+		require_once plugin_dir_path( dirname( __FILE__ ) ) . 'includes/class-myworks-wc-qbo-sync-intercom-integration.php';
+
+		/**
+		 * The class responsible for Mixpanel integration
+		 * @since 3.0.4
+		 */
+		require_once plugin_dir_path( dirname( __FILE__ ) ) . 'includes/class-myworks-wc-qbo-sync-mixpanel-integration.php';
 
 		$this->loader = new MyWorks_WC_QBO_Sync_Loader();
 
@@ -335,6 +465,8 @@ class MyWorks_WC_QBO_Sync {
 		add_action( 'wp_ajax_mw_wc_qbo_sync_odpage_sync_status', 'mw_wc_qbo_sync_odpage_sync_status' );
 
 		add_action( 'wp_ajax_mw_wc_qbo_sync_settings_refresh_qb_data', 'mw_wc_qbo_sync_settings_refresh_qb_data' );
+		add_action( 'wp_ajax_mw_wc_qbo_sync_quick_refresh', 'mw_wc_qbo_sync_quick_refresh' );
+		add_action( 'wp_ajax_mw_wc_qbo_sync_rescan_data', 'mw_wc_qbo_sync_rescan_data' );
 	}
 
 	/**

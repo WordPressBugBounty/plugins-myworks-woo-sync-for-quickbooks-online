@@ -84,3 +84,8 @@ if($tab=='customer' && !$MSQS_QL->is_plugin_active('customer-custom-post-type-ma
 	*/
 	require_once plugin_dir_path( __FILE__ ) . 'myworks-wc-qbo-sync-admin-push-dashboard.php';
 }
+
+// Track Mixpanel event
+if ( class_exists( 'MyWorks_WC_QBO_Sync_Mixpanel_Integration' ) ) {
+	MyWorks_WC_QBO_Sync_Mixpanel_Integration::track_event( 'Push: Viewed', array( 'push_type' => ! empty( $tab ) ? $tab : 'dashboard' ) );
+}

@@ -76,11 +76,12 @@ if($include_this_function){
 					$is_unpaid_order = true;
 				}
 				
+				# Empty/unmapped payment methods fall back to the "Other" mapping. Refs Xero#78
 				if($this->wacs_base_cur_enabled()){
 					$base_currency = get_woocommerce_currency();
-					$payment_method_map_data  = $this->get_mapped_payment_method_data($_payment_method,$base_currency);
+					$payment_method_map_data  = $this->get_pm_map_data_with_other_fallback($_payment_method,$base_currency);
 				}else{
-					$payment_method_map_data  = $this->get_mapped_payment_method_data($_payment_method,$_order_currency);
+					$payment_method_map_data  = $this->get_pm_map_data_with_other_fallback($_payment_method,$_order_currency);
 				}
 				
 				//
@@ -504,6 +505,9 @@ if($include_this_function){
 											if(!empty($qbo_item['ClassRef'])){
 												$salesItemLineDetail->setClassRef($qbo_item['ClassRef']);
 											}
+											if(!empty($qbo_item['DimensionRef'])){
+												$this->apply_ies_dimensions($line, $qbo_item['DimensionRef']);
+											}
 											
 											$gp_line->addSalesItemLineDetail($salesItemLineDetail);
 											$GroupLineDetail->addLine($gp_line);
@@ -611,6 +615,9 @@ if($include_this_function){
 										//
 										if(!empty($qbo_item['ClassRef'])){
 											$salesItemLineDetail->setClassRef($qbo_item['ClassRef']);
+										}
+										if(!empty($qbo_item['DimensionRef'])){
+											$this->apply_ies_dimensions($line, $qbo_item['DimensionRef']);
 										}
 										
 										$gp_line->addSalesItemLineDetail($salesItemLineDetail);
@@ -743,6 +750,9 @@ if($include_this_function){
 											if(!empty($qbo_item['ClassRef'])){
 												$salesItemLineDetail->setClassRef($qbo_item['ClassRef']);
 											}
+											if(!empty($qbo_item['DimensionRef'])){
+												$this->apply_ies_dimensions($line, $qbo_item['DimensionRef']);
+											}
 											
 											$gp_line->addSalesItemLineDetail($salesItemLineDetail);
 											$GroupLineDetail->addLine($gp_line);
@@ -855,6 +865,9 @@ if($include_this_function){
 										//
 										if(!empty($qbo_item['ClassRef'])){
 											$salesItemLineDetail->setClassRef($qbo_item['ClassRef']);
+										}
+										if(!empty($qbo_item['DimensionRef'])){
+											$this->apply_ies_dimensions($line, $qbo_item['DimensionRef']);
 										}
 
 										$gp_line->addSalesItemLineDetail($salesItemLineDetail);
@@ -1093,6 +1106,9 @@ if($include_this_function){
 						if(isset($qbo_item["ClassRef"]) && $qbo_item["ClassRef"]!=''){
 							$salesItemLineDetail->setClassRef($qbo_item["ClassRef"]);
 						}
+						if(isset($qbo_item["DimensionRef"]) && $qbo_item["DimensionRef"]!=''){
+							$this->apply_ies_dimensions($line, $qbo_item["DimensionRef"]);
+						}
 
 
 						if($this->option_checked('mw_wc_qbo_sync_invoice_date')){
@@ -1119,7 +1135,13 @@ if($include_this_function){
 								}
 							}
 						}
-						
+
+						// Per-line-item QuickBooks Service Date from order item meta 'qb_service_date' (issue #311).
+						$mw_qb_service_date = !empty($qbo_item['qb_service_date']) ? trim($qbo_item['qb_service_date']) : '';
+						if($mw_qb_service_date !== '' && preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $mw_qb_service_date, $mw_qb_sd_m) && checkdate((int)$mw_qb_sd_m[2], (int)$mw_qb_sd_m[3], (int)$mw_qb_sd_m[1])){
+							$salesItemLineDetail->setServiceDate($mw_qb_service_date);
+						}
+
 						$line->addSalesItemLineDetail($salesItemLineDetail);
 						$invoice->addLine($line);
 						
@@ -1160,6 +1182,10 @@ if($include_this_function){
 							
 							if($salesItemLineDetail->countClassRef()){
 								$salesItemLineDetail_D->setClassRef($salesItemLineDetail->getClassRef());
+							}
+							$_ce = $line->get('CustomExtensions');
+							if(!empty($_ce)){
+								$line_D->set('CustomExtensions', $_ce);
 							}
 							
 							if($salesItemLineDetail->countServiceDate()){
@@ -1258,10 +1284,20 @@ if($include_this_function){
 							$salesItemLineDetail->setItemRef($df_ItemRef);
 							$salesItemLineDetail->setQty($Qty);
 							$salesItemLineDetail->setUnitPrice($UnitPrice);
+							if($is_inclusive && $_line_tax > 0){
+								$TaxInclusiveAmt_Fee = (float) $UnitPrice + (float) $_line_tax;
+								$TaxInclusiveAmt_Fee = $this->trim_after_decimal_place($TaxInclusiveAmt_Fee, 7);
+								$NetAmountTaxable += (float) $UnitPrice;
+								$salesItemLineDetail->setTaxInclusiveAmt($TaxInclusiveAmt_Fee);
+							}
 							/**/
-							$df_ClassRef = $this->get_wc_fee_product_class_ref($df_ItemRef);
+							$df_ClassRef = $this->get_wc_fee_product_class_ref($df_ItemRef, isset($df['name']) ? $df['name'] : '');
 							if(!empty($df_ClassRef)){
 								$salesItemLineDetail->setClassRef($df_ClassRef);
+							}
+							$mw_wc_qbo_sync_inv_sr_txn_qb_dimension = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+							if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_dimension) && $this->get_qbo_company_setting('TrackDimensions')){
+								$this->apply_ies_dimensions($line, $mw_wc_qbo_sync_inv_sr_txn_qb_dimension);
 							}
 							
 							$line->addSalesItemLineDetail($salesItemLineDetail);
@@ -1303,6 +1339,10 @@ if($include_this_function){
 							if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_class) && $this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
 								$salesItemLineDetail->setClassRef($mw_wc_qbo_sync_inv_sr_txn_qb_class);
 							}
+							$mw_wc_qbo_sync_inv_sr_txn_qb_dimension = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+							if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_dimension) && $this->get_qbo_company_setting('TrackDimensions')){
+								$this->apply_ies_dimensions($line, $mw_wc_qbo_sync_inv_sr_txn_qb_dimension);
+							}
 							
 							$salesItemLineDetail->setUnitPrice($pgc_amount);
 							
@@ -1342,6 +1382,10 @@ if($include_this_function){
 							$mw_wc_qbo_sync_inv_sr_txn_qb_class = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_class');
 							if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_class) && $this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
 								$salesItemLineDetail->setClassRef($mw_wc_qbo_sync_inv_sr_txn_qb_class);
+							}
+							$mw_wc_qbo_sync_inv_sr_txn_qb_dimension = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+							if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_dimension) && $this->get_qbo_company_setting('TrackDimensions')){
+								$this->apply_ies_dimensions($line, $mw_wc_qbo_sync_inv_sr_txn_qb_dimension);
 							}
 							
 							$salesItemLineDetail->setUnitPrice($pgc_amount);
@@ -1392,6 +1436,10 @@ if($include_this_function){
 							$mw_wc_qbo_sync_inv_sr_txn_qb_class = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_class');
 							if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_class) && $this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
 								$salesItemLineDetail->setClassRef($mw_wc_qbo_sync_inv_sr_txn_qb_class);
+							}
+							$mw_wc_qbo_sync_inv_sr_txn_qb_dimension = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+							if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_dimension) && $this->get_qbo_company_setting('TrackDimensions')){
+								$this->apply_ies_dimensions($line, $mw_wc_qbo_sync_inv_sr_txn_qb_dimension);
 							}
 							
 							$salesItemLineDetail->setUnitPrice($pgc_amount);
@@ -1557,6 +1605,10 @@ if($include_this_function){
 						if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_class) && $this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
 							$salesItemLineDetail->setClassRef($mw_wc_qbo_sync_inv_sr_txn_qb_class);
 						}
+						$mw_wc_qbo_sync_inv_sr_txn_qb_dimension = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+						if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_dimension) && $this->get_qbo_company_setting('TrackDimensions')){
+							$this->apply_ies_dimensions($line, $mw_wc_qbo_sync_inv_sr_txn_qb_dimension);
+						}
 						
 						$line->addSalesItemLineDetail($salesItemLineDetail);
 						$invoice->addLine($line);
@@ -1582,9 +1634,13 @@ if($include_this_function){
 
 
 						$salesItemLineDetail->setItemRef($shipping_product_arr["ItemRef"]);
+						$salesItemLineDetail->setQty(1);
 
 						if(isset($shipping_product_arr["ClassRef"]) && $shipping_product_arr["ClassRef"]!=''){
 							$salesItemLineDetail->setClassRef($shipping_product_arr["ClassRef"]);
+						}
+						if(isset($shipping_product_arr["DimensionRef"]) && $shipping_product_arr["DimensionRef"]!=''){
+							$this->apply_ies_dimensions($line, $shipping_product_arr["DimensionRef"]);
 						}
 
 						if($this->wacs_base_cur_enabled()){
@@ -1676,6 +1732,10 @@ if($include_this_function){
 						if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_class) && $this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
 							$salesItemLineDetail->setClassRef($mw_wc_qbo_sync_inv_sr_txn_qb_class);
 						}
+						$mw_wc_qbo_sync_inv_sr_txn_qb_dimension = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+						if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_dimension) && $this->get_qbo_company_setting('TrackDimensions')){
+							$this->apply_ies_dimensions($line, $mw_wc_qbo_sync_inv_sr_txn_qb_dimension);
+						}
 						
 						$line->addSalesItemLineDetail($salesItemLineDetail);
 						$invoice->addLine($line);
@@ -1698,35 +1758,45 @@ if($include_this_function){
 				if($this->option_checked('mw_wc_qbo_sync_no_ad_discount_li')){
 					$qbo_is_discount_allowed = false;
 				}
-				$discount_line_item_allowed = false;
-				
+				$discount_line_item_allowed = $this->option_checked('mw_wc_qbo_sync_discount_as_separate_line_item');
+
 				//
 				if(!$is_sync_discount_line){
 					$qbo_is_discount_allowed = false;
 				}
-				
-				if(!empty($used_coupons) && $discount_line_item_allowed){
+
+				if(!empty($used_coupons)){
 					foreach($used_coupons as $coupon){
 						$coupon_name = $coupon['name'];
+						$is_specifically_mapped = $this->has_specific_coupon_mapping($coupon_name);
+						if(!$discount_line_item_allowed && !$is_specifically_mapped){
+							continue;
+						}
 						$coupon_discount_amount = $coupon['discount_amount'];
 						$coupon_discount_amount = -1 * abs($coupon_discount_amount);
 
 						$coupon_discount_amount_tax = $coupon['discount_amount_tax'];
-						
+
 						if($this->wacs_base_cur_enabled()){
 							$coupon_discount_amount_base_currency = $this->get_array_isset($coupon,'discount_amount_base_currency',0);
 							$coupon_discount_amount_base_currency = -1 * abs($coupon_discount_amount_base_currency);
-							
+
 							$coupon_discount_amount_tax_base_currency = $coupon['discount_amount_tax_base_currency'];
 						}
-						
+
 						$coupon_product_arr = $this->get_mapped_coupon_product($coupon_name);
+						if($discount_line_item_allowed && !$is_specifically_mapped){
+							$default_discount_item = (int) $this->get_option('mw_wc_qbo_sync_default_quickBooks_discount_line_item');
+							if($default_discount_item > 0){
+								$coupon_product_arr['ItemRef'] = $default_discount_item;
+							}
+						}
 						$line = new QuickBooks_IPP_Object_Line();
-						
+
 						$Description = $coupon_product_arr['Description'];
 
 						$line->setDetailType('SalesItemLineDetail');
-						if($qbo_is_discount_allowed){
+						if($qbo_is_discount_allowed && !$is_specifically_mapped && !$discount_line_item_allowed){
 							$line->setAmount(0);
 						}else{
 							if($this->wacs_base_cur_enabled()){
@@ -1736,15 +1806,24 @@ if($include_this_function){
 								$line->setAmount($coupon_discount_amount);
 							}
 						}
-						
+
 						$line->setDescription($Description);
 
 						$salesItemLineDetail = new QuickBooks_IPP_Object_SalesItemLineDetail();
 						$salesItemLineDetail->setItemRef($coupon_product_arr['ItemRef']);
+						$salesItemLineDetail->setQty(1);
 						if(isset($coupon_product_arr["ClassRef"]) && $coupon_product_arr["ClassRef"]!=''){
 							$salesItemLineDetail->setClassRef($coupon_product_arr["ClassRef"]);
+						} elseif($discount_line_item_allowed && !$is_specifically_mapped) {
+							$_default_class = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_class');
+							if(!empty($_default_class) && $this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
+								$salesItemLineDetail->setClassRef($_default_class);
+							}
 						}
-						if($qbo_is_discount_allowed){
+						if(isset($coupon_product_arr["DimensionRef"]) && $coupon_product_arr["DimensionRef"]!=''){
+							$this->apply_ies_dimensions($line, $coupon_product_arr["DimensionRef"]);
+						}
+						if($qbo_is_discount_allowed && !$is_specifically_mapped && !$discount_line_item_allowed){
 							//$salesItemLineDetail->setUnitPrice(0);
 						}else{
 							if($this->wacs_base_cur_enabled()){
@@ -1803,7 +1882,7 @@ if($include_this_function){
 				
 				/*Discount Line*/
 				$is_n_dl_added = false;
-				if($_cart_discount && $qbo_is_discount_allowed){
+				if($_cart_discount && $qbo_is_discount_allowed && !$discount_line_item_allowed){
 					$is_n_dl_added = true;
 					if($is_negative_fee_discount_line){
 						$nfd_amount = abs($nfd_amount);
@@ -1998,6 +2077,10 @@ if($include_this_function){
 						if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_class) && $this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
 							$salesItemLineDetail->setClassRef($mw_wc_qbo_sync_inv_sr_txn_qb_class);
 						}
+						$mw_wc_qbo_sync_inv_sr_txn_qb_dimension = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+						if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_dimension) && $this->get_qbo_company_setting('TrackDimensions')){
+							$this->apply_ies_dimensions($line, $mw_wc_qbo_sync_inv_sr_txn_qb_dimension);
+						}
 						
 						$salesItemLineDetail->setUnitPrice($txn_fee_amount);
 						
@@ -2136,6 +2219,10 @@ if($include_this_function){
 					if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_class) && $this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
 						$salesItemLineDetail->setClassRef($mw_wc_qbo_sync_inv_sr_txn_qb_class);
 					}
+					$mw_wc_qbo_sync_inv_sr_txn_qb_dimension = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+					if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_dimension) && $this->get_qbo_company_setting('TrackDimensions')){
+						$this->apply_ies_dimensions($line, $mw_wc_qbo_sync_inv_sr_txn_qb_dimension);
+					}
 
 					$line->addSalesItemLineDetail($salesItemLineDetail);
 					$invoice->addLine($line);
@@ -2167,6 +2254,10 @@ if($include_this_function){
 						$mw_wc_qbo_sync_inv_sr_txn_qb_class = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_class');
 						if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_class) && $this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
 							$salesItemLineDetail->setClassRef($mw_wc_qbo_sync_inv_sr_txn_qb_class);
+						}
+						$mw_wc_qbo_sync_inv_sr_txn_qb_dimension = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+						if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_dimension) && $this->get_qbo_company_setting('TrackDimensions')){
+							$this->apply_ies_dimensions($line, $mw_wc_qbo_sync_inv_sr_txn_qb_dimension);
 						}
 						
 						if($this->get_qbo_company_setting('is_sales_tax')){
@@ -2442,6 +2533,14 @@ if($include_this_function){
 				
 				/**/
 				$mw_wc_qbo_sync_inv_sr_txn_qb_department = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_department');
+				// Map > Rules + existing-map fallback: if no global txn-level Department is set,
+				// use the first plain Department ID captured during line-item / shipping / coupon / fee
+				// resolution. record_txn_dimension_id() filters out IES Custom Dimension combos
+				// so IES companies with real Custom Dimensions still apply them per-line.
+				if (empty($mw_wc_qbo_sync_inv_sr_txn_qb_department) && $this->get_qbo_company_setting('TrackDepartments')) {
+					$_rule_dept = $this->get_first_txn_dimension_id();
+					if (!empty($_rule_dept)) { $mw_wc_qbo_sync_inv_sr_txn_qb_department = $_rule_dept; }
+				}
 				if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_department)){
 					$invoice->setDepartmentRef($mw_wc_qbo_sync_inv_sr_txn_qb_department);
 					$is_dpt_added = true;
@@ -2513,7 +2612,8 @@ if($include_this_function){
 				if(is_array($cf_map_data) && count($cf_map_data)){
 					//$wacfm = $this->get_wc_avl_cf_map_fields();
 					$qacfm = $this->get_qbo_avl_cf_map_fields();
-					
+
+					$invoice->unsetCustomField(); // Clear existing CFs to avoid duplicates on update
 					foreach($cf_map_data as $wcfm_k_id => $wcfm_v){
 						$wcfm_k = $this->get_woo_field_fm_cmd($wcfm_k_id,$cfm_iv);
 						$wcfm_k = trim($wcfm_k);
@@ -2576,7 +2676,7 @@ if($include_this_function){
 												if(!empty($wk_sak) && isset($invoice_data[$wcfm_k])){
 													$wcf_val_s = $invoice_data[$wcfm_k];
 													if(!empty($wcf_val_s)){
-														$wcf_val_s_arr = @unserialize($wcf_val_s);
+														$wcf_val_s_arr = is_array($wcf_val_s) ? $wcf_val_s : @unserialize($wcf_val_s);
 														#New
 														if(is_array($wcf_val_s_arr) && isset($wcf_val_s_arr[0][$wk_sak])){
 															$wcf_val_s_arr = $wcf_val_s_arr[0];
@@ -2603,7 +2703,7 @@ if($include_this_function){
 							
 							if(!empty($wcf_val) && isset($qacfm[$wcfm_v])){
 								$wcf_val = $this->cfm_ft_ev_pv($wcf_val,$wcfm_ext_data);
-								
+
 								$qbo_cf_arr = $this->get_qbo_company_setting('sf_str_type_custom_field_list');
 								switch ($wcfm_v) {
 									case "":								
@@ -2617,10 +2717,10 @@ if($include_this_function){
 													$wcfm_v_arr = explode(',',$wcfm_v);
 													if(is_array($wcfm_v_arr) && count($wcfm_v_arr)==2){
 														$cf_s = array_map('trim', $wcfm_v_arr);
-														$cf_s_id = (int) $cf_s[0];
+														$cf_s_id = $cf_s[0];
 														$cf_s_name = $cf_s[1];
-														if($cf_s_id && $cf_s_name!=''){
-															if(!is_array($wcf_val) && !is_object($wcf_val)){
+														if(!empty($cf_s_id) && $cf_s_name!=''){
+															if(!empty($cf_s_id) && !is_array($wcf_val) && !is_object($wcf_val)){
 																$wcf_val = (string) $wcf_val;
 																//
 																$wcf_val = $this->get_array_isset(array('wcf_val'=>$wcf_val),'wcf_val','',true,31);
@@ -2964,6 +3064,9 @@ if($include_this_function){
 				//die;
 				//return false;
 				
+				// QuickBooks tax engine (2026-11-13): non-US documents using the Shipping field need a discount line.
+				$this->add_zero_discount_for_shipping_field( $invoice, $qbo_company_country );
+
 				if ($resp = $invoiceService->update($Context, $realm, $invoice->getId(), $invoice)){
 					$qbo_inv_id = $this->qbo_clear_braces($invoice->getId());
 					$log_title.="Update Order #$ord_id_num\n";
@@ -2975,7 +3078,18 @@ if($include_this_function){
 					/*Order Note Add*/
 					$order = wc_get_order( $wc_inv_id );
 					$o_note = __('Order updated in QuickBooks Online - MyWorks Sync','mw_wc_qbo_sync');
-					$order->add_order_note($o_note);
+					if ($order) {
+						// AddInvoice has written this since #359, but only for orders exported after it.
+						// Writing it here too backfills every order that predates the key the first time
+						// it is pushed again, so the payment pull can match on the Id instead of falling
+						// back to DocNumber evidence. Refs #428.
+						// Persisted before the note, per .claude/rules/sync-engine.md: a timeout between
+						// the two must not leave order history claiming a successful update while the
+						// authoritative link the payment pull needs was never stored.
+						$order->update_meta_data('_mw_qbo_sync_qbo_inv_id', $qbo_inv_id);
+						$order->save();
+						$order->add_order_note($o_note);
+					}
 					
 					/*Send Invoice*/
 					if(($this->get_option('mw_wc_qbo_sync_send_inv_sr_afsi_qb_option') == 'f_a_o') || ($is_unpaid_order && $this->get_option('mw_wc_qbo_sync_send_inv_sr_afsi_qb_option') == 'o_f_u_o')){
@@ -3004,8 +3118,13 @@ if($include_this_function){
 					/*Order Note Add*/
 					$order = wc_get_order( $wc_inv_id );
 					$o_note = __('Order attempted update to QuickBooks but failed. Check MyWorks Sync > Log for more info.','mw_wc_qbo_sync');
-					$order->add_order_note($o_note);
-					
+					// Same guard as the success branch above. A queue row for an order deleted since it
+					// was queued reaches here with wc_get_order() returning false, and the unguarded call
+					// fataled on it - turning a logged sync failure into a dead request. Refs #428.
+					if ($order) {
+						$order->add_order_note($o_note);
+					}
+
 					return false;
 				}
 

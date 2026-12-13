@@ -13,6 +13,13 @@ $show_avl_fields = (isset($_GET['show_fields']) && $_GET['show_fields']=='1')?tr
 
 
 if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_map_wc_qbo_cf', 'map_wc_qbo_cf' ) ) {
+	# A nonce proves intent, not authorization, and every page of this plugin is
+	# registered with the 'read' capability - so any logged-in user can reach this
+	# form. Require the WooCommerce capability before mutating anything. Refs #414
+	if ( ! current_user_can( 'manage_woocommerce' ) ) {
+		wp_die( esc_html__( 'You do not have permission to change these mappings.', 'mw_wc_qbo_sync' ), '', array( 'response' => 403 ) );
+	}
+
 	
 	//$MSQS_QL->_p($_POST);
 	// Use hardcoded table name to prevent SQL injection - table names cannot be prepared
@@ -47,6 +54,10 @@ if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_map_wc_qbo_c
 				$wpdb->query($wpdb->prepare($query, $values)); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
 			}			
 		}
+	}
+	// Track Mixpanel event
+	if ( class_exists( 'MyWorks_WC_QBO_Sync_Mixpanel_Integration' ) ) {
+		MyWorks_WC_QBO_Sync_Mixpanel_Integration::track_event( 'Map: Saved', array( 'map_type' => 'custom-field' ) );
 	}
 	$MSQS_QL->set_session_val('map_page_update_message',__('Custom fields mapped successfully.','mw_wc_qbo_sync'));
 	$MSQS_QL->redirect($page_url);

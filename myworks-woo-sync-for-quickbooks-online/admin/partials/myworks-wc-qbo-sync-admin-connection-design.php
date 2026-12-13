@@ -7,8 +7,14 @@ global $MSQS_QL;
 
 $disable_access_token = true;
 
+// Force fresh connection check on Connection page - clear stale credential cache
+delete_option('mw_wc_qbo_sync_conn_cred_local_key');
+
+// Reinitialize with parameters for fresh connection test
 if($MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){
-	$MSQS_QL = new MyWorks_WC_QBO_Sync_QBO_Lib(true,false,false,true);
+	$MSQS_QL = new MyWorks_WC_QBO_Sync_QBO_Lib(true, false, false, true);
+}else{
+	$MSQS_QL = new MyWorks_WC_QBO_Sync_QBO_Lib(false, false, false, true);
 }
 
 $plugin_dir_url = plugin_dir_url( dirname(__FILE__) );
@@ -366,7 +372,7 @@ $ldfcpv = $MWQS_OF->get_ldfcpv();
 		<?php endif;?>
 		
 		<?php
-			$invalid_license_msg = '<strong>Please enter your MyWorks license key to continue.</strong> </br><a target="_blank" href="https://myworks.software/pricing/?utm_source=plugin_link&utm_medium=link&utm_campaign=plugin_link#woocommerce+quickbooks_online">Don\'t have one? Sign up for a MyWorks account here.</a></br></br>';
+			$invalid_license_msg = '<strong>Please enter your MyWorks license key to continue.</strong> </br><a target="_blank" href="https://myworks.software/pricing/?utm_source=wordpress-plugin&utm_medium=plugin&utm_campaign=myworks-woo-qbo&utm_content=connection-page#woocommerce+quickbooks_online">Don\'t have one? Sign up for a MyWorks account here.</a></br></br>';
 			
 			if($MWQS_OF->get_license_status()=='Invalid'){
 				$invalid_license_msg = 'Please enter a valid MyWorks license key in order to continue.

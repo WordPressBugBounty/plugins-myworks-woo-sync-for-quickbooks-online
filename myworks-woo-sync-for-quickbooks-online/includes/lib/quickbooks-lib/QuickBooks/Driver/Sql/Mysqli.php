@@ -373,7 +373,7 @@ class QuickBooks_Driver_Sql_Mysqli extends QuickBooks_Driver_Sql
 			
 			//print($sql);
 			
-			trigger_error('Database query error: ' . esc_html($errmsg) . ' (Error #' . absint($errnum) . ')', E_USER_ERROR);
+			trigger_error('Database query error: ' . esc_html($errmsg) . ' (Error #' . absint($errnum) . ')', E_USER_ERROR); // phpcs:ignore QITStandard.PHP.DebugCode.DebugFunctionFound
 			return false;
 		}
 		
@@ -434,7 +434,7 @@ class QuickBooks_Driver_Sql_Mysqli extends QuickBooks_Driver_Sql
 	{
 		if (is_array($str))
 		{
-			error_log('Param passed to _escape($str) was an array: ' . print_r($str, true));
+			error_log('Param passed to _escape($str) was an array: ' . print_r($str, true)); // phpcs:ignore QITStandard.PHP.DebugCode.DebugFunctionFound
 			$str = '';
 		}
 

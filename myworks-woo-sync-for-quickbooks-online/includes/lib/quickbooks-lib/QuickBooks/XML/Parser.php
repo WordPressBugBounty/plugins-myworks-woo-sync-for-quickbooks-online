@@ -155,7 +155,19 @@ class QuickBooks_XML_Parser
 		}
 		else if (substr(trim($mixed), 0, 1) != '<')
 		{
-			return file_get_contents($mixed);
+			// This branch exists so a caller can pass a path instead of XML, but the
+			// parser is also handed raw HTTP response bodies. When QBO answers with
+			// something that is not XML - a plain-text gateway error, or nothing at
+			// all after a timeout - that body used to be treated as a filename, so
+			// PHP emitted "file_get_contents(<response text>): Failed to open stream".
+			// Only read it when it really is a file; otherwise it is a failed
+			// response and there is no XML to parse. Refs #425.
+			if (is_string($mixed) && strlen($mixed) <= PHP_MAXPATHLEN && false === strpbrk($mixed, "\r\n\0") && @is_file($mixed) && is_readable($mixed))
+			{
+				return file_get_contents($mixed);
+			}
+
+			return '';
 		}
 
 		return $mixed;

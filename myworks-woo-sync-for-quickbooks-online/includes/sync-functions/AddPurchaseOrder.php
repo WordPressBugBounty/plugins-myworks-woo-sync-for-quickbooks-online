@@ -52,11 +52,12 @@ if($include_this_function){
 				$_order_currency = $this->get_array_isset($invoice_data,'_order_currency','',true);
 				$_payment_method = $this->get_array_isset($invoice_data,'_payment_method','',true);
 				
+				# Empty/unmapped payment methods fall back to the "Other" mapping. Refs Xero#78
 				if($this->wacs_base_cur_enabled()){
 					$base_currency = get_woocommerce_currency();
-					$payment_method_map_data  = $this->get_mapped_payment_method_data($_payment_method,$base_currency);
+					$payment_method_map_data  = $this->get_pm_map_data_with_other_fallback($_payment_method,$base_currency);
 				}else{
-					$payment_method_map_data  = $this->get_mapped_payment_method_data($_payment_method,$_order_currency);
+					$payment_method_map_data  = $this->get_pm_map_data_with_other_fallback($_payment_method,$_order_currency);
 				}
 				
 				$inv_due_date_days = (int) $this->get_array_isset($payment_method_map_data,'inv_due_date_days',0);
@@ -82,23 +83,34 @@ if($include_this_function){
 				$DocNumber = ($wc_inv_num!='')?$wc_inv_num:$wc_inv_id;
 				
 				$is_send_doc_num = true;
+				$is_qb_next_ord_num = false;
 				if($this->option_checked('mw_wc_qbo_sync_use_qb_next_ord_num_iowon') && !$this->get_qbo_company_setting('is_custom_txn_num_allowed')){
-					//$is_send_doc_num = false;
+					$is_qb_next_ord_num = true;
 					// HPOS Compatible meta retrieval
-				if (get_option('woocommerce_custom_orders_table_enabled') === 'yes') {
-					$order = wc_get_order($wc_inv_id);
-					$DocNumber = $order ? $order->get_meta('_mw_qbo_sync_ord_doc_no', true) : '';
-				} else {
-					$DocNumber = get_post_meta($wc_inv_id,'_mw_qbo_sync_ord_doc_no',true);
-				}
+					# Use the class's own guarded helper rather than reading the raw option:
+					# OrderUtil::custom_orders_table_usage_is_enabled() is WooCommerce's
+					# authoritative check for whether HPOS is actually the source of truth, and it
+					# is what the sibling sync functions already use. Refs #419
+					if ($this->is_hpos_enabled()) {
+						$order = wc_get_order($wc_inv_id);
+						$DocNumber = $order ? $order->get_meta('_mw_qbo_sync_ord_doc_no', true) : '';
+					} else {
+						$DocNumber = get_post_meta($wc_inv_id,'_mw_qbo_sync_ord_doc_no',true);
+					}
 					$DocNumber = trim($DocNumber);
 					if(empty($DocNumber)){
 						$this->save_log('Export Purchase Order Error #'.$ord_id_num,'Order QuickBooks Doc Number not found','PurchaseOrder',0);
 						return false;
 					}
 				}
-				
+
 				if($is_send_doc_num){
+					if(!$is_qb_next_ord_num){
+						$order_prefix = trim($this->get_option('mw_wc_qbo_sync_order_doc_num_prefix'));
+						if(!empty($order_prefix)){
+							$DocNumber = $order_prefix . $DocNumber;
+						}
+					}
 					$PurchaseOrder->setDocNumber($DocNumber);
 				}				
 				

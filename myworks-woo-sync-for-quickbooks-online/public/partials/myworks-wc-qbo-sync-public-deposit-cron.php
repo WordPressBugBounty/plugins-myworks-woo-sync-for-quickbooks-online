@@ -71,6 +71,23 @@ $return = array();
 $return['success'] = 0;
 $return['message'] = 'Not Authorized';
 
+// DO NOT DELETE THIS RESET AS "DEAD CODE" - it is what keeps this endpoint closed.
+// The access-token check above sets $extra_validate = true, and this line
+// unconditionally clears it again, so the guard below is always false and the whole
+// deposit-cron body is unreachable. That is the current intended state: the inner
+// Cron_Deposit()/Cron_Deposit_Sr() calls are also commented out, so the feature is
+// inert rather than half-working.
+//
+// Two consequences worth knowing before touching this file.
+// First: removing this line does NOT "restore" the feature - it turns the
+// $local_cron_key comparison below into a live authorisation check against a value
+// hardcoded in a plugin that ships to every customer, i.e. a shared secret anyone
+// can read. If the deposit cron is ever revived, replace that comparison with an
+// HMAC over the request body using a per-install secret before re-enabling it, and
+// add replay protection: a timestamp plus nonce checked server-side, or idempotent
+// deposit processing. An HMAC alone still lets a captured request be replayed to
+// duplicate deposits, which lands as wrong numbers in a merchant's books.
+// Second: there is no test coverage on this path, so a change here fails silently.
 $extra_validate = false;
 // && $dashboard_domain===$req_host
 if($Remote_LicenseKey!='' && $mw_wc_qbo_sync_license===$Remote_LicenseKey && $extra_validate){

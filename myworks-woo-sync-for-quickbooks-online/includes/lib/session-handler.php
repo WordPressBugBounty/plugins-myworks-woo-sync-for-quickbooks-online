@@ -178,7 +178,12 @@ class MyWorks_WC_QBO_Sync_QBO_Lib_Session_Handler extends WC_Session {
 	public function forget_session() {
 		#wc_setcookie( $this->_cookie, '', time() - YEAR_IN_SECONDS, $this->use_secure_cookie(), true );
 
-		wc_empty_cart();
+		// Hooked to wp_logout, which also fires in wp-admin - but WooCommerce only
+		// loads wc-cart-functions.php on front-end requests, so this was a fatal on
+		// any admin-side logout and white-screened the dashboard. Refs #425.
+		if ( function_exists( 'wc_empty_cart' ) ) {
+			wc_empty_cart();
+		}
 
 		$this->_data        = array();
 		$this->_dirty       = false;

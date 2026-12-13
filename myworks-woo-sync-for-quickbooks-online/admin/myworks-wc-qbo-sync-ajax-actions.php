@@ -5,13 +5,17 @@ if ( ! defined( 'ABSPATH' ) )
 if ( ! defined( 'WPINC' ) ) {
 	die;
 }
-function myworks_wc_qbo_sync_check_license(){	
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_check_license', 'check_plugin_license' ) ) {
+function myworks_wc_qbo_sync_check_license(){
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_check_license', 'check_plugin_license' ) && current_user_can( 'manage_woocommerce' ) ) {
 		// process form data
 		global $MWQS_OF;
 		global $MSQS_QL;
-		$mw_wc_qbo_sync_localkey = get_option('mw_wc_qbo_sync_localkey','');
-		$mw_wc_qbo_sync_localkey = $MSQS_QL->sanitize($mw_wc_qbo_sync_localkey);
+		// Clear the cached local key before checking so is_valid_license() always
+		// makes a fresh remote API call. The 2-day local key cache is respected
+		// even when $realtime=true, so without this a plan change on the licensing
+		// server won't be reflected until the cache naturally expires.
+		delete_option('mw_wc_qbo_sync_localkey');
+		$mw_wc_qbo_sync_localkey = '';
 		
 		$mw_wc_qbo_sync_license =  $MWQS_OF->var_p('mw_wc_qbo_sync_license');
 		$mw_wc_qbo_sync_license = $MSQS_QL->sanitize($mw_wc_qbo_sync_license);
@@ -21,6 +25,10 @@ function myworks_wc_qbo_sync_check_license(){
 		}		
 		
 		if($MWQS_OF->is_valid_license($mw_wc_qbo_sync_license,$mw_wc_qbo_sync_localkey,true)){
+			// Track Mixpanel event
+			if ( class_exists( 'MyWorks_WC_QBO_Sync_Mixpanel_Integration' ) ) {
+				MyWorks_WC_QBO_Sync_Mixpanel_Integration::track_event( 'Plugin: Activated' );
+			}
 			echo 'License Activated';
 		}else{
 			echo 'Invalid License key';
@@ -30,14 +38,18 @@ function myworks_wc_qbo_sync_check_license(){
 }
 
 /*Not in Use*/
-function myworks_wc_qbo_sync_check_license_latest(){	
-	if ( ! empty( $_POST ) && check_admin_referer( 'mw_wc_qbo_sync_check_license_latest', 'check_plugin_license_latest' ) ) {
+function myworks_wc_qbo_sync_check_license_latest(){
+	if ( ! empty( $_POST ) && check_admin_referer( 'mw_wc_qbo_sync_check_license_latest', 'check_plugin_license_latest' ) && current_user_can( 'manage_woocommerce' ) ) {
 		// process form data
 		global $MWQS_OF;
 		global $MSQS_QL;
-		$mw_wc_qbo_sync_localkey = get_option('mw_wc_qbo_sync_localkey','');
-		$mw_wc_qbo_sync_localkey = $MSQS_QL->sanitize($mw_wc_qbo_sync_localkey);
-		
+		// Clear the cached local key before checking so is_valid_license() always
+		// makes a fresh remote API call. The 2-day local key cache is respected
+		// even when $realtime=true, so without this a plan change on the licensing
+		// server won't be reflected until the cache naturally expires.
+		delete_option('mw_wc_qbo_sync_localkey');
+		$mw_wc_qbo_sync_localkey = '';
+
 		$mw_wc_qbo_sync_license =  $MWQS_OF->var_p('mw_wc_qbo_sync_license');
 		$mw_wc_qbo_sync_license = $MSQS_QL->sanitize($mw_wc_qbo_sync_license);
 		
@@ -82,6 +94,13 @@ function myworks_wc_qbo_sync_check_license_latest(){
 }
 
 function mw_wc_qbo_sync_refresh_log_chart(){
+	$nonce = isset( $_POST['refresh_log_chart_nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['refresh_log_chart_nonce'] ) ) : '';
+	if ( ! wp_verify_nonce( $nonce, 'mw_wc_qbo_sync_refresh_log_chart' ) ) {
+		wp_die( esc_html__( 'Security check failed', 'mw_wc_qbo_sync' ), '', 403 );
+	}
+	if ( ! current_user_can( 'manage_woocommerce' ) ) {
+		wp_die( esc_html__( 'Permission denied', 'mw_wc_qbo_sync' ), '', 403 );
+	}
 	global $MSQS_QL;
 	$vp = $MSQS_QL->var_p('period');
 	$vp  = $MSQS_QL->sanitize($vp);
@@ -104,7 +123,7 @@ function mw_wc_qbo_sync_window(){
 	//
 	global $wpdb;
 	
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_window', 'window_qbo_sync' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_window', 'window_qbo_sync' ) && current_user_can( 'manage_woocommerce' ) ) {
 		//
 		if($MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){
 			$MSQS_QL = new MyWorks_WC_QBO_Sync_QBO_Lib(true);
@@ -493,7 +512,7 @@ function mw_wc_qbo_sync_window(){
 }
 
 function mw_wc_qbo_sync_clear_all_mappings(){	
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_clear_all_mappings', 'clear_all_mappings' ) ) {		
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_clear_all_mappings', 'clear_all_mappings' ) && current_user_can( 'manage_woocommerce' ) ) {		
 		global $wpdb;
 		$wpdb->query("DELETE FROM `".$wpdb->prefix."mw_wc_qbo_sync_customer_pairs` WHERE `id` > 0 ");
 		$wpdb->query("TRUNCATE TABLE `".$wpdb->prefix."mw_wc_qbo_sync_customer_pairs` ");
@@ -531,7 +550,7 @@ function mw_wc_qbo_sync_clear_all_mappings(){
 }
 
 function mw_wc_qbo_sync_clear_all_mappings_products(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_clear_all_mappings_products', 'clear_all_mappings_products' ) ) {	
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_clear_all_mappings_products', 'clear_all_mappings_products' ) && current_user_can( 'manage_woocommerce' ) ) {	
 		global $wpdb;
 		$wpdb->query("DELETE FROM `".$wpdb->prefix."mw_wc_qbo_sync_product_pairs` WHERE `id` > 0 ");
 		$wpdb->query("TRUNCATE TABLE `".$wpdb->prefix."mw_wc_qbo_sync_product_pairs` ");
@@ -541,7 +560,7 @@ function mw_wc_qbo_sync_clear_all_mappings_products(){
 }
 
 function mw_wc_qbo_sync_clear_all_mappings_variations(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_clear_all_mappings_variations', 'clear_all_mappings_variations' ) ) {	
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_clear_all_mappings_variations', 'clear_all_mappings_variations' ) && current_user_can( 'manage_woocommerce' ) ) {	
 		global $wpdb;
 		$wpdb->query("DELETE FROM `".$wpdb->prefix."mw_wc_qbo_sync_variation_pairs` WHERE `id` > 0 ");
 		$wpdb->query("TRUNCATE TABLE `".$wpdb->prefix."mw_wc_qbo_sync_variation_pairs` ");
@@ -551,7 +570,7 @@ function mw_wc_qbo_sync_clear_all_mappings_variations(){
 }
 
 function mw_wc_qbo_sync_clear_all_mappings_customers(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_clear_all_mappings_customers', 'clear_all_mappings_customers' ) ) {	
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_clear_all_mappings_customers', 'clear_all_mappings_customers' ) && current_user_can( 'manage_woocommerce' ) ) {	
 		global $wpdb;
 		$wpdb->query("DELETE FROM `".$wpdb->prefix."mw_wc_qbo_sync_customer_pairs` WHERE `id` > 0 ");
 		$wpdb->query("TRUNCATE TABLE `".$wpdb->prefix."mw_wc_qbo_sync_customer_pairs` ");
@@ -561,7 +580,7 @@ function mw_wc_qbo_sync_clear_all_mappings_customers(){
 }
 
 function mw_wc_qbo_sync_clear_all_mappings_vendors(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_clear_all_mappings_vendors', 'clear_all_mappings_vendors' ) ) {	
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_clear_all_mappings_vendors', 'clear_all_mappings_vendors' ) && current_user_can( 'manage_woocommerce' ) ) {	
 		global $wpdb;
 		$wpdb->query("DELETE FROM `".$wpdb->prefix."mw_wc_qbo_sync_vendor_pairs` WHERE `id` > 0 ");
 		$wpdb->query("TRUNCATE TABLE `".$wpdb->prefix."mw_wc_qbo_sync_vendor_pairs` ");
@@ -571,7 +590,7 @@ function mw_wc_qbo_sync_clear_all_mappings_vendors(){
 }
 
 function mw_wc_qbo_sync_automap_vendors(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_vendors', 'automap_vendors' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_vendors', 'automap_vendors' ) && current_user_can( 'manage_woocommerce' ) ) {
 		global $MSQS_QL;
 		$map_count = (int) $MSQS_QL->AutoMapVendor();
 		//echo 'Success';
@@ -581,7 +600,7 @@ function mw_wc_qbo_sync_automap_vendors(){
 }
 
 function mw_wc_qbo_sync_automap_vendors_by_name(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_vendors_by_name', 'automap_vendors_by_name' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_vendors_by_name', 'automap_vendors_by_name' ) && current_user_can( 'manage_woocommerce' ) ) {
 		global $MSQS_QL;
 		$map_count = (int) $MSQS_QL->AutoMapVendorByName();
 		//echo 'Success';
@@ -591,7 +610,7 @@ function mw_wc_qbo_sync_automap_vendors_by_name(){
 }
 
 function mw_wc_qbo_sync_automap_customers(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_customers', 'automap_customers' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_customers', 'automap_customers' ) && current_user_can( 'manage_woocommerce' ) ) {
 		global $MSQS_QL;
 		$map_count = (int) $MSQS_QL->AutoMapCustomer();
 		//echo 'Success';
@@ -601,7 +620,7 @@ function mw_wc_qbo_sync_automap_customers(){
 }
 
 function mw_wc_qbo_sync_automap_customers_wf_qf(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_customers_wf_qf', 'automap_customers_wf_qf' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_customers_wf_qf', 'automap_customers_wf_qf' ) && current_user_can( 'manage_woocommerce' ) ) {
 		global $MSQS_QL;
 		
 		$cam_wf = (isset($_POST['cam_wf']))?trim(sanitize_text_field($_POST['cam_wf'])):'';
@@ -621,7 +640,7 @@ function mw_wc_qbo_sync_automap_customers_wf_qf(){
 
 //28-07-2017
 function mw_wc_qbo_sync_automap_customers_by_name(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_customers_by_name', 'automap_customers_by_name' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_customers_by_name', 'automap_customers_by_name' ) && current_user_can( 'manage_woocommerce' ) ) {
 		global $MSQS_QL;
 		$map_count = (int) $MSQS_QL->AutoMapCustomerByName();
 		//echo 'Success';
@@ -631,7 +650,7 @@ function mw_wc_qbo_sync_automap_customers_by_name(){
 }
 
 function mw_wc_qbo_sync_automap_products(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_products', 'automap_products' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_products', 'automap_products' ) && current_user_can( 'manage_woocommerce' ) ) {
 		global $MSQS_QL;
 		$map_count = (int) $MSQS_QL->AutoMapProduct();
 		//echo 'Success';
@@ -641,7 +660,7 @@ function mw_wc_qbo_sync_automap_products(){
 }
 
 function mw_wc_qbo_sync_automap_products_wf_qf(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_products_wf_qf', 'automap_products_wf_qf' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_products_wf_qf', 'automap_products_wf_qf' ) && current_user_can( 'manage_woocommerce' ) ) {
 		global $MSQS_QL;
 		
 		$pam_wf = (isset($_POST['pam_wf']))?trim(sanitize_text_field($_POST['pam_wf'])):'';
@@ -660,7 +679,7 @@ function mw_wc_qbo_sync_automap_products_wf_qf(){
 }
 
 function mw_wc_qbo_sync_automap_products_by_name(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_products_by_name', 'automap_products_by_name' ) ) {		
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_products_by_name', 'automap_products_by_name' ) && current_user_can( 'manage_woocommerce' ) ) {		
 		global $MSQS_QL;
 		$map_count = (int) $MSQS_QL->AutoMapProductByName();
 		//echo 'Success';
@@ -671,7 +690,7 @@ function mw_wc_qbo_sync_automap_products_by_name(){
 
 //26-04-2017
 function mw_wc_qbo_sync_automap_variations(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_variations', 'automap_variations' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_variations', 'automap_variations' ) && current_user_can( 'manage_woocommerce' ) ) {
 		global $MSQS_QL;
 		$map_count = (int) $MSQS_QL->AutoMapVariation();
 		//echo 'Success';
@@ -681,7 +700,7 @@ function mw_wc_qbo_sync_automap_variations(){
 }
 
 function mw_wc_qbo_sync_automap_variations_wf_qf(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_variations_wf_qf', 'automap_variations_wf_qf' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_automap_variations_wf_qf', 'automap_variations_wf_qf' ) && current_user_can( 'manage_woocommerce' ) ) {
 		global $MSQS_QL;
 		
 		$vam_wf = (isset($_POST['vam_wf']))?trim(sanitize_text_field($_POST['vam_wf'])):'';
@@ -700,7 +719,7 @@ function mw_wc_qbo_sync_automap_variations_wf_qf(){
 }
 
 function mw_wc_qbo_sync_clear_all_logs(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_clear_all_logs', 'mwqs_clear_all_logs' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_clear_all_logs', 'mwqs_clear_all_logs' ) && current_user_can( 'manage_woocommerce' ) ) {
 		global $wpdb;	
 		$wpdb->query("DELETE FROM `".$wpdb->prefix."mw_wc_qbo_sync_log` WHERE `id` > 0 ");
 		$wpdb->query("TRUNCATE TABLE `".$wpdb->prefix."mw_wc_qbo_sync_log` ");
@@ -710,7 +729,7 @@ function mw_wc_qbo_sync_clear_all_logs(){
 }
 
 function mw_wc_qbo_sync_clear_all_log_errors(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_clear_all_log_errors', 'mwqs_clear_all_log_errors' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_clear_all_log_errors', 'mwqs_clear_all_log_errors' ) && current_user_can( 'manage_woocommerce' ) ) {
 		global $wpdb;
 		$wpdb->query("DELETE FROM `".$wpdb->prefix."mw_wc_qbo_sync_log` WHERE `success` = 0 ");
 		echo 'Success';
@@ -719,7 +738,7 @@ function mw_wc_qbo_sync_clear_all_log_errors(){
 }
 
 function mw_wc_qbo_sync_clear_all_queues(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_clear_all_queues', 'mwqs_clear_all_queues' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_clear_all_queues', 'mwqs_clear_all_queues' ) && current_user_can( 'manage_woocommerce' ) ) {
 		global $wpdb;	
 		$wpdb->query("DELETE FROM `".$wpdb->prefix."mw_wc_qbo_sync_real_time_sync_queue` WHERE `id` > 0 AND `run` = 0 ");
 		//$wpdb->query("TRUNCATE TABLE `".$wpdb->prefix."mw_wc_qbo_sync_real_time_sync_queue` ");
@@ -729,7 +748,7 @@ function mw_wc_qbo_sync_clear_all_queues(){
 }
 
 function mw_wc_qbo_sync_trial_license_check_again(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_trial_license_check_again', 'trial_license_check_again' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_trial_license_check_again', 'trial_license_check_again' ) && current_user_can( 'manage_woocommerce' ) ) {
 		global $MSQS_QL;
 		if($MSQS_QL->option_checked('mw_wc_qbo_sync_trial_license')){
 			delete_option('mw_wc_qbo_sync_localkey');
@@ -741,15 +760,17 @@ function mw_wc_qbo_sync_trial_license_check_again(){
 
 
 function mw_wc_qbo_sync_del_license_local_key(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_del_license_local_key', 'del_license_local_key' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_del_license_local_key', 'del_license_local_key' ) && current_user_can( 'manage_woocommerce' ) ) {
+		// Deleting the localkey cache forces is_valid_license() to make a fresh
+		// remote API call on the next page load, picking up any plan changes.
 		delete_option('mw_wc_qbo_sync_localkey');
 		echo 'Success';
-	}	
+	}
 	wp_die();
 }
 
 function mw_wc_qbo_sync_del_conn_cred_local_key(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_del_conn_cred_local_key', 'del_conn_cred_local_key' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_del_conn_cred_local_key', 'del_conn_cred_local_key' ) && current_user_can( 'manage_woocommerce' ) ) {
 		delete_option('mw_wc_qbo_sync_conn_cred_local_key');
 		echo 'Success';
 	}	
@@ -757,7 +778,7 @@ function mw_wc_qbo_sync_del_conn_cred_local_key(){
 }
 
 function mw_wc_qbo_sync_qcpp_on_off(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_qcpp_on_off', 'qcpp_on_off' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_qcpp_on_off', 'qcpp_on_off' ) && current_user_can( 'manage_woocommerce' ) ) {
 		global $MSQS_QL;
 		$r_arr = array();
 		$qcpp_val = (int) $MSQS_QL->var_p('qcpp_val');
@@ -777,7 +798,7 @@ function mw_wc_qbo_sync_qcpp_on_off(){
 }
 
 function mw_wc_qbo_sync_get_nqc_time_diff(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_get_nqc_time_diff', 'nqc_time_diff' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_get_nqc_time_diff', 'nqc_time_diff' ) && current_user_can( 'manage_woocommerce' ) ) {
 		global $MSQS_QL;
 		$cdt = $MSQS_QL->now('Y-m-d H:i:s');
 		$next_queue_cron_run = wp_next_scheduled( 'mw_qbo_sync_queue_cron_hook' );
@@ -790,7 +811,7 @@ function mw_wc_qbo_sync_get_nqc_time_diff(){
 
 //
 function mw_wc_qbo_sync_rg_all_inc_variation_names(){	
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_rg_all_inc_variation_names', 'rg_all_inc_variation_names' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_rg_all_inc_variation_names', 'rg_all_inc_variation_names' ) && current_user_can( 'manage_woocommerce' ) ) {
 		global $MSQS_QL;		
 		//$tot_vn_updated =  $MSQS_QL->Fix_All_WooCommerce_Variations_Names();
 		$tot_vn_updated = 0;
@@ -803,6 +824,9 @@ function mw_wc_qbo_sync_rg_all_inc_variation_names(){
 function mw_wc_qbo_sync_redirect_deactivation_popup() {
 
 	if ( ! isset( $_POST['_wpnonce'] ) || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['_wpnonce'] ) ), 'myworks_wc_qbo_sync_deactivate_feedback_nonce' ) ) {
+		wp_send_json_error();
+	}
+	if ( ! current_user_can( 'manage_woocommerce' ) ) {
 		wp_send_json_error();
 	}
 
@@ -845,7 +869,7 @@ function mw_wc_qbo_sync_redirect_deactivation_popup() {
 
 //
 function mw_wc_qbo_sync_odpage_qbsync(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_odpage_qbsync', 'odpage_qbsync' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_odpage_qbsync', 'odpage_qbsync' ) && current_user_can( 'manage_woocommerce' ) ) {
 		$id = (isset($_POST['ord_id']))?(int) $_POST['ord_id']:0;
 		if($id > 0){
 			global $MSQS_QL;
@@ -879,7 +903,7 @@ function mw_wc_qbo_sync_odpage_qbsync(){
 }
 
 function mw_wc_qbo_sync_odpage_sync_status(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_odpage_syncstatus', 'odpage_syncstatus' ) ) {
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_odpage_syncstatus', 'odpage_syncstatus' ) && current_user_can( 'manage_woocommerce' ) ) {
 		$ord_ids = (isset($_POST['ord_ids']) && is_array($_POST['ord_ids'])) ? array_map('absint', $_POST['ord_ids']) : array();
 		global $MSQS_QL;
 		
@@ -924,8 +948,12 @@ function mw_wc_qbo_sync_odpage_sync_status(){
 					if(!empty($wc_inv_no)){
 						$ord_no = $wc_inv_no;
 					}
+					$order_prefix = trim($MSQS_QL->get_option('mw_wc_qbo_sync_order_doc_num_prefix'));
+					if(!empty($order_prefix)){
+						$ord_no = $order_prefix . $ord_no;
+					}
 				}
-				
+
 				$n_ord_ids[$osa][$oi] = "'".$ord_no."'";
 				if($MSQS_QL->is_plugin_active('split-order-custom-po-for-myworks-qbo-sync')){
 					$n_ord_ids[$osa]['S-'.$oi] = "'S-".$ord_no."'";
@@ -971,7 +999,7 @@ function mw_wc_qbo_sync_odpage_sync_status(){
 }
 
 function mw_wc_qbo_sync_settings_refresh_qb_data(){
-	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_settings_refresh_qb_data', 'settings_refresh_qb_data' ) ) {	
+	if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_settings_refresh_qb_data', 'settings_refresh_qb_data' ) && current_user_can( 'manage_woocommerce' ) ) {	
 		global $MSQS_QL;
 		if($MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){
 			$MSQS_QL = new MyWorks_WC_QBO_Sync_QBO_Lib(true);
@@ -984,44 +1012,196 @@ function mw_wc_qbo_sync_settings_refresh_qb_data(){
 			update_option('mw_wc_qbo_sync_app_data_new_qbo_companyinfo_object','');
 			$MSQS_QL->refresh_preferences_and_company_info();
 
-			# Classes
-			update_option('mw_wc_qbo_sync_app_data_new_qbo_classes','');
+			// Each list is replaced only by its own save_all_* call, which overwrites the stored
+			// value on success. The clear that used to run first emptied the list before the read,
+			// so a read that failed left the merchant with no list at all. Refs #466
+			$mw_failed_lists = array();
 			$MSQS_QL->save_all_classes();
-
-			# Payment Methods
-			update_option('mw_wc_qbo_sync_app_data_new_qbo_paymentmethods','');
+			if($MSQS_QL->list_read_failed()){ $mw_failed_lists[] = 'Classes'; }
 			$MSQS_QL->save_all_payment_methods();
-
-			# Terms
-			update_option('mw_wc_qbo_sync_app_data_new_qbo_terms','');
+			if($MSQS_QL->list_read_failed()){ $mw_failed_lists[] = 'Payment Methods'; }
 			$MSQS_QL->save_all_terms();
-
-			# Taxcodes
-			update_option('mw_wc_qbo_sync_app_data_new_qbo_taxcodes','');
+			if($MSQS_QL->list_read_failed()){ $mw_failed_lists[] = 'Terms'; }
 			$MSQS_QL->save_all_taxcodes();
-
-			# Departments
-			update_option('mw_wc_qbo_sync_app_data_new_qbo_departments','');
+			if($MSQS_QL->list_read_failed()){ $mw_failed_lists[] = 'Tax Codes'; }
 			$MSQS_QL->save_all_departments();
-
-			# Customer Types
-			update_option('mw_wc_qbo_sync_app_data_new_qbo_customertypes','');
-			$MSQS_QL->save_all_customertypes();		
-
-			# Accounts
-			update_option('mw_wc_qbo_sync_app_data_new_qbo_accounts','');
+			if($MSQS_QL->list_read_failed()){ $mw_failed_lists[] = 'Departments'; }
+			$MSQS_QL->save_all_customertypes();
+			if($MSQS_QL->list_read_failed()){ $mw_failed_lists[] = 'Customer Types'; }
 			$MSQS_QL->save_all_accounts();
-
-			# Categories
-			update_option('mw_wc_qbo_sync_app_data_new_qbo_categories','');
+			if($MSQS_QL->list_read_failed()){ $mw_failed_lists[] = 'Accounts'; }
 			$MSQS_QL->save_all_categories();
-
-			# Vendors
-			update_option('mw_wc_qbo_sync_app_data_new_qbo_vendors','');
+			if($MSQS_QL->list_read_failed()){ $mw_failed_lists[] = 'Categories'; }
 			$MSQS_QL->save_all_vendors();
+			if($MSQS_QL->list_read_failed()){ $mw_failed_lists[] = 'Vendors'; }
 
+			if( ! empty( $mw_failed_lists ) ){
+				wp_send_json_error( array( 'message' => esc_html( sprintf(
+					/* translators: %s: comma separated list names, e.g. Accounts, Terms. */
+					__( 'These QuickBooks lists could not be read in full, so they were left as they were: %s. Please try again.', 'mw_wc_qbo_sync' ),
+					implode( ', ', $mw_failed_lists )
+				) ) ) );
+				wp_die();
+			}
 			echo 'Success';
-		}		
+		}
 	}
+	wp_die();
+}
+
+function mw_wc_qbo_sync_quick_refresh(){
+	$nonce = isset( $_POST['quick_refresh_nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['quick_refresh_nonce'] ) ) : '';
+	if ( ! wp_verify_nonce( $nonce, 'mw_wc_qbo_sync_quick_refresh' ) ) {
+		echo esc_html__('Security check failed', 'mw_wc_qbo_sync');
+		wp_die();
+	}
+	if ( ! current_user_can( 'manage_woocommerce' ) ) {
+		echo esc_html__('Permission denied', 'mw_wc_qbo_sync');
+		wp_die();
+	}
+	global $MSQS_QL;
+	if($MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){
+		$MSQS_QL = new MyWorks_WC_QBO_Sync_QBO_Lib(true);
+	}
+	if($MSQS_QL->is_connected()){
+		$customer_count = $MSQS_QL->quick_refresh_qbo_customers();
+		$product_count = $MSQS_QL->quick_refresh_qbo_products();
+
+		// false means a page or the count could not be read, so the cached list and the
+		// mappings were left alone. Say that rather than report a count of 0. Refs #466
+		if($customer_count === false || $product_count === false){
+			echo wp_json_encode( array( 'message' => esc_html( $MSQS_QL->get_last_refresh_error() ) ) );
+			wp_die();
+		}
+
+		$customer_count = (int) $customer_count;
+		$product_count = (int) $product_count;
+		$msg = sprintf( __('<p>Total Customers Recognized: %s</p>', 'mw_wc_qbo_sync'), $customer_count );
+		$msg .= sprintf( __('<p>Total Products Recognized: %s</p>', 'mw_wc_qbo_sync'), $product_count );
+		$response = array(
+			'message'        => wp_kses_post($msg),
+			'customer_count' => $customer_count,
+			'product_count'  => $product_count,
+		);
+		if($MSQS_QL->is_wq_vendor_pm_enable()){
+			$vendor_count = $MSQS_QL->quick_refresh_qbo_vendors();
+			if($vendor_count === false){
+				echo wp_json_encode( array( 'message' => esc_html( $MSQS_QL->get_last_refresh_error() ) ) );
+				wp_die();
+			}
+			$vendor_count = (int) $vendor_count;
+			$response['message'] .= wp_kses_post( sprintf( __('<p>Total Vendors Recognized: %s</p>', 'mw_wc_qbo_sync'), $vendor_count ) );
+		}
+		echo wp_json_encode($response);
+	} else {
+		echo wp_json_encode( array( 'message' => esc_html__('QuickBooks Not Connected', 'mw_wc_qbo_sync') ) );
+	}
+	wp_die();
+}
+
+function mw_wc_qbo_sync_rescan_data(){
+	$nonce = isset( $_POST['rescan_nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['rescan_nonce'] ) ) : '';
+	if ( ! wp_verify_nonce( $nonce, 'mw_wc_qbo_sync_rescan_data' ) ) {
+		wp_send_json_error( array( 'message' => esc_html__( 'Security check failed', 'mw_wc_qbo_sync' ) ) );
+		wp_die();
+	}
+	if ( ! current_user_can( 'manage_woocommerce' ) ) {
+		wp_send_json_error( array( 'message' => esc_html__( 'Permission denied', 'mw_wc_qbo_sync' ) ) );
+		wp_die();
+	}
+
+	$rescan_type = isset( $_POST['rescan_type'] ) ? sanitize_text_field( wp_unslash( $_POST['rescan_type'] ) ) : '';
+
+	global $MSQS_QL;
+	if ( $MSQS_QL->option_checked( 'mw_wc_qbo_sync_pause_up_qbo_conection' ) ) {
+		$MSQS_QL = new MyWorks_WC_QBO_Sync_QBO_Lib( true );
+	}
+
+	$response = array( 'message' => '', 'reload' => false );
+
+	if ( in_array( $rescan_type, array( 'qbo_products', 'qbo_customers', 'qbo_data' ), true ) ) {
+		if ( ! $MSQS_QL->is_connected() ) {
+			wp_send_json_error( array( 'message' => esc_html__( 'QuickBooks Not Connected', 'mw_wc_qbo_sync' ) ) );
+			wp_die();
+		}
+	}
+
+	switch ( $rescan_type ) {
+		case 'wc_products':
+			$response['message']  = esc_html__( 'WooCommerce Products rescanned successfully.', 'mw_wc_qbo_sync' );
+			$response['redirect'] = esc_url( admin_url( 'admin.php?page=myworks-wc-qbo-map&tab=product' ) );
+			break;
+
+		case 'wc_customers':
+			$response['message']  = esc_html__( 'WooCommerce Customers rescanned successfully.', 'mw_wc_qbo_sync' );
+			$response['redirect'] = esc_url( admin_url( 'admin.php?page=myworks-wc-qbo-map&tab=customer' ) );
+			break;
+
+		case 'qbo_products':
+			$count = $MSQS_QL->quick_refresh_qbo_products();
+			// Nothing was changed when this is false - see Refs #466.
+			if($count === false){
+				wp_send_json_error( array( 'message' => esc_html( $MSQS_QL->get_last_refresh_error() ) ) );
+				wp_die();
+			}
+			$count                = (int) $count;
+			$response['message']  = wp_kses_post( sprintf( __( '<p>Total Products Recognized: %d</p>', 'mw_wc_qbo_sync' ), $count ) );
+			break;
+
+		case 'qbo_customers':
+			$count = $MSQS_QL->quick_refresh_qbo_customers();
+			// Nothing was changed when this is false - see Refs #466.
+			if($count === false){
+				wp_send_json_error( array( 'message' => esc_html( $MSQS_QL->get_last_refresh_error() ) ) );
+				wp_die();
+			}
+			$count                = (int) $count;
+			$response['message']  = wp_kses_post( sprintf( __( '<p>Total Customers Recognized: %d</p>', 'mw_wc_qbo_sync' ), $count ) );
+			break;
+
+		case 'qbo_data':
+			update_option( 'mw_wc_qbo_sync_app_data_new_qbo_preferences_object', '' );
+			update_option( 'mw_wc_qbo_sync_app_data_new_qbo_companyinfo_object', '' );
+			$MSQS_QL->refresh_preferences_and_company_info();
+			// Each list is replaced only by its own save_all_* call, which overwrites the stored
+			// value on success. The clear that used to run first emptied the list before the read,
+			// so a read that failed left the merchant with no list at all. Refs #466
+			$mw_failed_lists = array();
+			$MSQS_QL->save_all_classes();
+			if($MSQS_QL->list_read_failed()){ $mw_failed_lists[] = 'Classes'; }
+			$MSQS_QL->save_all_payment_methods();
+			if($MSQS_QL->list_read_failed()){ $mw_failed_lists[] = 'Payment Methods'; }
+			$MSQS_QL->save_all_terms();
+			if($MSQS_QL->list_read_failed()){ $mw_failed_lists[] = 'Terms'; }
+			$MSQS_QL->save_all_taxcodes();
+			if($MSQS_QL->list_read_failed()){ $mw_failed_lists[] = 'Tax Codes'; }
+			$MSQS_QL->save_all_departments();
+			if($MSQS_QL->list_read_failed()){ $mw_failed_lists[] = 'Departments'; }
+			$MSQS_QL->save_all_customertypes();
+			if($MSQS_QL->list_read_failed()){ $mw_failed_lists[] = 'Customer Types'; }
+			$MSQS_QL->save_all_accounts();
+			if($MSQS_QL->list_read_failed()){ $mw_failed_lists[] = 'Accounts'; }
+			$MSQS_QL->save_all_categories();
+			if($MSQS_QL->list_read_failed()){ $mw_failed_lists[] = 'Categories'; }
+			$MSQS_QL->save_all_vendors();
+			if($MSQS_QL->list_read_failed()){ $mw_failed_lists[] = 'Vendors'; }
+			if( ! empty( $mw_failed_lists ) ){
+				wp_send_json_error( array( 'message' => esc_html( sprintf(
+					/* translators: %s: comma separated list names, e.g. Accounts, Terms. */
+					__( 'These QuickBooks lists could not be read in full, so they were left as they were: %s. Please try again.', 'mw_wc_qbo_sync' ),
+					implode( ', ', $mw_failed_lists )
+				) ) ) );
+				wp_die();
+			}
+			$response['message'] = esc_html__( 'QuickBooks data rescanned successfully.', 'mw_wc_qbo_sync' );
+			$response['reload']  = true;
+			break;
+
+		default:
+			wp_send_json_error( array( 'message' => esc_html__( 'Invalid rescan type', 'mw_wc_qbo_sync' ) ) );
+			wp_die();
+	}
+
+	wp_send_json_success( $response );
 	wp_die();
 }

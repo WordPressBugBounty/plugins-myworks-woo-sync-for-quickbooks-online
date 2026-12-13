@@ -50,7 +50,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 	 * @param      string    $version    The version of this plugin.
 	 */
 	 
-	private $cur_db_version = '1.6';
+	private $cur_db_version = '1.8';
 	public function __construct( $plugin_name, $version ) {
 
 		$this->plugin_name = $plugin_name;
@@ -99,12 +99,13 @@ class MyWorks_WC_QBO_Sync_Admin {
 				'_refund_amount'    => 'amount',
 				'_refunded_by'      => 'refunded_by',
 				'_refunded_payment' => 'refunded_payment',
-				'_refund_reason'    => 'reason',
+				'_refund_reason'    => 'reason'
 			);
 			foreach ($refund_meta_key_to_props as $meta_key => $prop) {
 				$value = $refund->{"get_$prop"}('edit');
 				$legacy_meta[ $meta_key ] = $value;
 			}
+			$legacy_meta['_refund_type'] = $refund->get_meta( '_refund_type' );
 			$order_id = $order->get_parent_id();
 			$order = wc_get_order($order_id);
 		}
@@ -272,13 +273,12 @@ class MyWorks_WC_QBO_Sync_Admin {
 	public function mw_wc_qbo_admin_init(){
 		# Admin Head
 		add_action('admin_head', array($this,'mwqbos_admin_head'));
-		
+
 		global $MSQS_QL;
-		if(!current_user_can('manage_woocommerce') && !current_user_can('view_woocommerce_report')){
-			//remove_menu_page( 'myworks-wc-qbo-sync' );
-			return false;
-		}		
-		
+
+		// Check for plugin update and refresh license metadata if needed
+		$this->check_plugin_update_and_refresh_license();
+
 		if(!$this->is_woocommerce_active()){
 			deactivate_plugins( WP_PLUGIN_DIR . '/myworks-woo-sync-for-quickbooks-online/myworks-woo-sync-for-quickbooks-online.php' );
 		  	add_action( 'admin_notices', array($this,'qbo_init_check_admin_notice') );
@@ -394,11 +394,6 @@ class MyWorks_WC_QBO_Sync_Admin {
 		}		
 		
 		if($isPluginAdminPage){
-			# HelpScout
-			echo '<script type="text/javascript">!function(e,t,n){function a(){var e=t.getElementsByTagName("script")[0],n=t.createElement("script");n.type="text/javascript",n.async=!0,n.src="https://beacon-v2.helpscout.net",e.parentNode.insertBefore(n,e)}if(e.Beacon=n=function(t,n,a){e.Beacon.readyQueue.push({method:t,options:n,data:a})},n.readyQueue=[],"complete"===t.readyState)return a();e.attachEvent?e.attachEvent("onload",a):e.addEventListener("load",a,!1)}(window,document,window.Beacon||function(){});
-			</script>
-			<script type="text/javascript">window.Beacon(\'init\', \'e2db1e6b-1123-49de-b467-f708e56f447d\')</script>';
-
 			# ProductFruits
 			echo '<script type="text/javascript">
 			    (function(w,d,u){
@@ -476,6 +471,40 @@ class MyWorks_WC_QBO_Sync_Admin {
 	}
 	
 	//
+	/**
+	 * Intuit rejects a changedSince older than 30 days. The inventory and pricing windows were
+	 * written back unchanged, so on a store that has run for a month the stored start is already
+	 * past that and every CDC call fails. Pull it forward so those stores recover, and say so in
+	 * the log, because the days in between are not read. Refs #466
+	 *
+	 * @param string $timestamp  The stored window start.
+	 * @param string $suffix     The UTC offset this callback appends, '' or '-00:00'.
+	 * @param string $label      What the window is for, used in the log title.
+	 * @return string
+	 */
+	private function mwqbosync_cdc_window_start($timestamp,$suffix,$label){
+		global $MSQS_QL;
+
+		// 29, not 30, so a store whose clock sits a few hours off UTC still lands inside the limit.
+		$oldest_allowed = time() - ( 29 * DAY_IN_SECONDS );
+		$window_start = strtotime($timestamp);
+
+		if($window_start && $window_start >= $oldest_allowed){
+			return $timestamp;
+		}
+
+		$moved_to = gmdate('Y-m-d',$oldest_allowed).'T'.gmdate('H:i:s',$oldest_allowed).$suffix;
+
+		$MSQS_QL->save_log(
+			$label.' CDC Window Reset',
+			'The stored change window started '.$timestamp.', which QuickBooks no longer accepts - it allows 30 days. It has been moved to '.$moved_to.'. Changes older than that were not read.',
+			'CDC',
+			0
+		);
+
+		return $moved_to;
+	}
+
 	public function mwqbosync_inventory_import_schedule_hook_callback(){
 		global $MSQS_QL;
 		if($MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){
@@ -509,11 +538,32 @@ class MyWorks_WC_QBO_Sync_Admin {
 				
 				$timestamp = date('Y-m-d', strtotime($datetime)) . 'T' . date('H:i:s', strtotime($datetime));
 			}
+
+			// The window end is taken before the request and saved after it. This used to write
+			// $timestamp - the start it had just read - straight back, so the start never moved,
+			// the window grew without bound, and once it passed the 30 days Intuit allows for
+			// changedSince every call failed. Refs #466
+			$cdc_now = new DateTime('now', new DateTimeZone('UTC'));
+			$new_timestamp = $cdc_now->format('Y-m-d').'T'.$cdc_now->format('H:i:s');
+			$timestamp = $this->mwqbosync_cdc_window_start($timestamp,'','Inventory');
 			
 			$cdc_objects = array('Item');
 			
 			$CDCService = new QuickBooks_IPP_Service_ChangeDataCapture();
 			$cdc = $CDCService->cdc($Context, $realm, $cdc_objects,	$timestamp);
+
+			// cdc() returns false only when the request itself failed; an empty change set is an
+			// array. The window is left where it is so this same span is read again next run. Refs #466
+			if($cdc === false){
+				$MSQS_QL->save_log('Inventory CDC Import Failed','QuickBooks did not answer the change request for the window starting '.$timestamp.'. The window has been left in place and will be read again on the next run.','CDC',0);
+
+				// Store the start that was just used, so the retry covers the same span. Without this
+				// a store with no stored window yet would compute a fresh one-hour window on the next
+				// run and skip everything that changed in between. Refs #466
+				update_option('mw_qbo_sync_iishc_cdc_last_inv_impt_timestamp',$timestamp);
+
+				return false;
+			}
 			
 			$cdc_ivnt_ids = array();
 			if($cdc && count($cdc)){
@@ -539,8 +589,11 @@ class MyWorks_WC_QBO_Sync_Admin {
 					$MSQS_QL->save_log('CDC Cron QBO Item Inventory Ids',print_r(array('Timestamp'=>$timestamp,'QBO Inventory Ids'=>$cdc_ivnt_ids),true),'CDC',2);
 				}
 				
-				update_option('mw_qbo_sync_iishc_cdc_last_inv_impt_timestamp',$timestamp);
 			}
+
+			// Advanced whether or not anything changed: an empty change set is a real answer, and
+			// this used to write the unchanged window start back instead. Refs #466
+			update_option('mw_qbo_sync_iishc_cdc_last_inv_impt_timestamp',$new_timestamp);
 			
 		}
 	}
@@ -573,11 +626,32 @@ class MyWorks_WC_QBO_Sync_Admin {
 				
 				$timestamp = date('Y-m-d', strtotime($datetime)) . 'T' . date('H:i:s', strtotime($datetime));
 			}
+
+			// The window end is taken before the request and saved after it. This used to write
+			// $timestamp - the start it had just read - straight back, so the start never moved,
+			// the window grew without bound, and once it passed the 30 days Intuit allows for
+			// changedSince every call failed. Refs #466
+			$cdc_now = new DateTime('now', new DateTimeZone('UTC'));
+			$new_timestamp = $cdc_now->format('Y-m-d').'T'.$cdc_now->format('H:i:s');
+			$timestamp = $this->mwqbosync_cdc_window_start($timestamp,'','Pricing');
 			
 			$cdc_objects = array('Item');
 			
 			$CDCService = new QuickBooks_IPP_Service_ChangeDataCapture();
 			$cdc = $CDCService->cdc($Context, $realm, $cdc_objects,	$timestamp);
+
+			// cdc() returns false only when the request itself failed; an empty change set is an
+			// array. The window is left where it is so this same span is read again next run. Refs #466
+			if($cdc === false){
+				$MSQS_QL->save_log('Pricing CDC Import Failed','QuickBooks did not answer the change request for the window starting '.$timestamp.'. The window has been left in place and will be read again on the next run.','CDC',0);
+
+				// Store the start that was just used, so the retry covers the same span. Without this
+				// a store with no stored window yet would compute a fresh one-hour window on the next
+				// run and skip everything that changed in between. Refs #466
+				update_option('mw_qbo_sync_iishc_cdc_last_prc_impt_timestamp',$timestamp);
+
+				return false;
+			}
 			
 			$cdc_item_ids = array();
 			$it_arr = array('Inventory','Service','NonInventory'); //,'Group'
@@ -599,9 +673,9 @@ class MyWorks_WC_QBO_Sync_Admin {
 			}
 			
 			/**/
-			if(!empty($cdc_item_ids)){
-				update_option('mw_qbo_sync_iishc_cdc_last_prc_impt_timestamp',$timestamp);
-			}
+			// Advanced whether or not anything changed: an empty change set is a real answer, and
+			// this used to write the unchanged window start back instead. Refs #466
+			update_option('mw_qbo_sync_iishc_cdc_last_prc_impt_timestamp',$new_timestamp);
 			
 		}
 	}
@@ -634,15 +708,32 @@ class MyWorks_WC_QBO_Sync_Admin {
 				return false;
 			}
 
-			$last_timestamp = date('Y-m-d', strtotime($datetime)) . 'T' . date('H:i:s', strtotime($datetime)).'-00:00';
-            if(!empty($last_timestamp)){
-            	update_option('mw_qbo_sync_iishc_cdc_last_product_impt_timestamp',$last_timestamp);
-            }			
+			// Taken before the request but saved only after it comes back. Saving it here meant a
+			// window lost to a timeout was marked as read and its changes skipped for good. Refs #466
+			$new_timestamp = date('Y-m-d', strtotime($datetime)) . 'T' . date('H:i:s', strtotime($datetime)).'-00:00';
+
+			// This window used to advance on every run, so a stale one healed itself. Now that it
+			// only advances on success, a store whose cron has been off for a month would be stuck
+			// asking for a window QuickBooks refuses. Refs #466
+			$timestamp = $this->mwqbosync_cdc_window_start($timestamp,'-00:00','Product');
 			
 			$cdc_objects = array('Item');
 			
 			$CDCService = new QuickBooks_IPP_Service_ChangeDataCapture();
 			$cdc = $CDCService->cdc($Context, $realm, $cdc_objects,	$timestamp);
+
+			// cdc() returns false only when the request itself failed; an empty change set is an
+			// array. The window is left where it is so this same span is read again next run. Refs #466
+			if($cdc === false){
+				$MSQS_QL->save_log('Product CDC Import Failed','QuickBooks did not answer the change request for the window starting '.$timestamp.'. The window has been left in place and will be read again on the next run.','CDC',0);
+
+				// Store the start that was just used, so the retry covers the same span. Without this
+				// a store with no stored window yet would compute a fresh one-hour window on the next
+				// run and skip everything that changed in between. Refs #466
+				update_option('mw_qbo_sync_iishc_cdc_last_product_impt_timestamp',$timestamp);
+
+				return false;
+			}
 			
 			$cdc_item_ids = array();
 			$it_arr = array('Inventory','Service','NonInventory'); //,'Group'
@@ -672,6 +763,9 @@ class MyWorks_WC_QBO_Sync_Admin {
 			if(!empty($cdc_item_ids)){
 				#->
 			}
+
+			// The window is marked as read only now that QuickBooks has answered. Refs #466
+			update_option('mw_qbo_sync_iishc_cdc_last_product_impt_timestamp',$new_timestamp);
 			
 		}
 	}
@@ -708,15 +802,32 @@ class MyWorks_WC_QBO_Sync_Admin {
 				return false;
 			}
 
-			$last_timestamp = date('Y-m-d', strtotime($datetime)) . 'T' . date('H:i:s', strtotime($datetime)).'-00:00';
-            if(!empty($last_timestamp)){
-            	update_option('mw_qbo_sync_iishc_cdc_last_payment_impt_timestamp',$last_timestamp);
-            }
+			// Taken before the request but saved only after it comes back. Saving it here meant a
+			// window lost to a timeout was marked as read and its changes skipped for good. Refs #466
+			$new_timestamp = date('Y-m-d', strtotime($datetime)) . 'T' . date('H:i:s', strtotime($datetime)).'-00:00';
+
+			// This window used to advance on every run, so a stale one healed itself. Now that it
+			// only advances on success, a store whose cron has been off for a month would be stuck
+			// asking for a window QuickBooks refuses. Refs #466
+			$timestamp = $this->mwqbosync_cdc_window_start($timestamp,'-00:00','Payment');
 			
 			$cdc_objects = array('Payment');
 			
 			$CDCService = new QuickBooks_IPP_Service_ChangeDataCapture();
 			$cdc = $CDCService->cdc($Context, $realm, $cdc_objects,	$timestamp);
+
+			// cdc() returns false only when the request itself failed; an empty change set is an
+			// array. The window is left where it is so this same span is read again next run. Refs #466
+			if($cdc === false){
+				$MSQS_QL->save_log('Payment CDC Import Failed','QuickBooks did not answer the change request for the window starting '.$timestamp.'. The window has been left in place and will be read again on the next run.','CDC',0);
+
+				// Store the start that was just used, so the retry covers the same span. Without this
+				// a store with no stored window yet would compute a fresh one-hour window on the next
+				// run and skip everything that changed in between. Refs #466
+				update_option('mw_qbo_sync_iishc_cdc_last_payment_impt_timestamp',$timestamp);
+
+				return false;
+			}
 			
 			$cdc_item_ids = array();
 			
@@ -745,6 +856,9 @@ class MyWorks_WC_QBO_Sync_Admin {
 			if(!empty($cdc_item_ids)){
 				#->
 			}
+
+			// The window is marked as read only now that QuickBooks has answered. Refs #466
+			update_option('mw_qbo_sync_iishc_cdc_last_payment_impt_timestamp',$new_timestamp);
 			
 		}
 	}
@@ -1126,6 +1240,58 @@ class MyWorks_WC_QBO_Sync_Admin {
 	}
 	
 	/**
+	 * Log the "monthly order sync limit reached" signature, at most once a day.
+	 *
+	 * The #319 work replaced two save_log('Export Order Error','Monthly limit…') calls with
+	 * queue-adds, which left support without any log signature for "orders stopped syncing"
+	 * — and merchants who don't have Invoice real-time push enabled got neither a queue row
+	 * nor a log line. Throttled through a transient because the limit guards fire on every
+	 * order/product/inventory event, which would otherwise flood the log.
+	 */
+	public function mw_qbo_sync_log_osl_limit_once(){
+		if(get_transient('mw_wc_qbo_sync_osl_limit_logged')){
+			return;
+		}
+
+		global $MSQS_QL;
+		// Wording is deliberately conditional: the queue-adds on the limit paths only fire for
+		// sync types that have real-time push enabled, so promising that everything is queued
+		// would leave a manual-workflow merchant waiting for a reset that never syncs anything.
+		$MSQS_QL->save_log('Export Order Error','Monthly limit of orders synced has been reached. Syncing is paused. Activity for sync types that have real-time push enabled is being queued and will sync automatically when your plan resets — anything else will need a manual push. To manage your plan and view more details, visit MyWorks Sync > Connection.','Invoice',0);
+
+		set_transient('mw_wc_qbo_sync_osl_limit_logged', true, DAY_IN_SECONDS);
+	}
+
+	/**
+	 * The value to write to a limit-guarded queue row's `run` column after its handler ran.
+	 *
+	 * Normally 1, which hands the row to the end-of-run "DELETE ... WHERE run = 1" purge.
+	 * Returns 0 — leaving the row queued — when a dispatched handler refused the item AND the
+	 * monthly cap is now exhausted.
+	 *
+	 * The loop's pre-dispatch lp_chk_osl_allwd() only OBSERVES the allowance, it does not
+	 * reserve it. A concurrent real-time push (a checkout, an inventory change) can consume the
+	 * last one while the handler is mid-flight; the handler's own limit guard then refuses the
+	 * item and returns false. Marking that row run = 1 purges it and the change is gone for
+	 * good — the same data-loss mechanism as #415 critical 1, reached through a concurrent cap
+	 * transition instead of the drain's own increments. Re-queueing cannot rescue it either,
+	 * because real_time_hooks_add_queue() dedupes against the row still being processed.
+	 *
+	 * $dispatched is the branch's existing $run marker: 1 only when the handler was actually
+	 * called, 0 when the branch skipped it as a duplicate of a row already handled this run.
+	 * A skipped duplicate must still be purged, so it keeps 1.
+	 */
+	public function mw_qbo_sync_osl_row_run_flag($dispatched, $success){
+		global $MSQS_QL;
+
+		if(!$dispatched || $success){
+			return 1;
+		}
+
+		return $MSQS_QL->lp_chk_osl_allwd() ? 1 : 0;
+	}
+
+	/**
 	 * Improved version of queue cron function with smart delays and better error handling
 	 * Includes dynamic delay adjustment and enhanced logging
 	 */
@@ -1137,35 +1303,72 @@ class MyWorks_WC_QBO_Sync_Admin {
 		$lfp = MW_QBO_SYNC_LOG_DIR;
 		$lf = $lfp . 'ql.lock';
 		$fp = fopen($lf, "w");
-		if($fp && flock($fp, LOCK_EX | LOCK_NB)){
-			//
-		}else{
+		// Fail CLOSED when the lock file cannot be opened at all (unwritable log directory).
+		// Draining unlocked would let two concurrent runs read the same `run` = 0 rows and push
+		// both — duplicate QuickBooks transactions, which is the one outcome that cannot be undone
+		// from the WordPress side. A queue that stops draining is a visible delay; duplicate
+		// invoices are wrong numbers in a merchant's books. save_log() writes to the log TABLE,
+		// not to this directory, so the signature survives the very condition that triggers it;
+		// throttled to once a day because a drain is attempted on init.
+		if(!$fp){
+			if(!get_transient('mw_wc_qbo_sync_ql_lock_failed_logged')){
+				$MSQS_QL->save_log('Queue Sync Error','Could not open the queue lock file, so queue syncing is paused to avoid duplicate syncs from two runs at once. Make the plugin log directory writable to resume.','Queue',0);
+				set_transient('mw_wc_qbo_sync_ql_lock_failed_logged', true, DAY_IN_SECONDS);
+			}
+			return false;
+		}
+
+		// Another drain already holds the lock — bail whether or not debug logging is on. This
+		// return used to sit INSIDE the $is_dqfr_p check, so on default settings (debug queue
+		// logging off) a drainer that could not take the lock carried on anyway: two runs then
+		// read the same `run` = 0 rows and both consumed the forced-run trigger below. flock is
+		// released when the holding process exits, so a crashed run cannot wedge this.
+		if(!flock($fp, LOCK_EX | LOCK_NB)){
 			if($is_dqfr_p){
 				$MSQS_QL->save_log('Queue Sync Debug','Queue Function Already Running','Queue',2);
-				return false;
-			}			
+			}
+			return false;
 		}
-		
-		//
-		if($is_forced){
-			delete_option('mw_wc_qbo_sync_force_queue_run');
-		}		
-		
+
 		//$MSQS_QL->save_log('Queue Sync Run Test','Queue Function Executed','Queue',2);
 		if($MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){
 			$MSQS_QL = new MyWorks_WC_QBO_Sync_QBO_Lib(true);
 		}
-		
+
 		if(!$MSQS_QL->is_connected()){
 			if($fp && is_resource($fp)) flock($fp, LOCK_UN);
 			return false;
 		}
-		
+
+		// Consume the forced-run trigger BEFORE reading the queue below, never after. Every
+		// producer arms this flag AFTER its INSERT (see real_time_hooks_add_queue call sites), so
+		// a row this run's SELECT cannot see necessarily re-arms the flag after this delete — the
+		// trigger can no longer be lost to a WooCommerce hook queueing work mid-drain. Consuming
+		// it after the loop instead (as this method briefly did) reopened exactly that race,
+		// because the file lock above serializes drainers but not producers.
+		// Deliberately placed after the is_connected() bail above: a run that cannot reach
+		// QuickBooks must leave the trigger alone so the next run still drains.
+		if($is_forced){
+			delete_option('mw_wc_qbo_sync_force_queue_run');
+		}
+
+		// NOTE: there is deliberately NO pre-loop "monthly limit reached -> return" guard here.
+		// One used to sit at this point, but it returned before the loop could inspect
+		// item_action, so when the cap was already exhausted it blocked EVERY queued row —
+		// including PaymentPush, RefundPush, CustomerPush, OrderVoid and CategoryPush, whose
+		// handlers contain no limit guard and would have synced fine. Holding those stranded a
+		// payment for an invoice already in QuickBooks. The per-item guard inside the loop is
+		// now the only cap gate: it holds just the limit-guarded actions and lets the rest run.
+
+		// Declared out here rather than beside the loop: the catch-all section at the end of
+		// this method reads it, and that section runs even when the queue is empty.
+		$osl_limit_stopped_run = false;
+
 		$qoa_ids = array();
 		$qpa_ids = array();
 		$qca_ids = array();
 		$qov_ids = array();
-		
+
 		global $wpdb;
 		$qq = "SELECT * FROM {$wpdb->prefix}mw_wc_qbo_sync_real_time_sync_queue WHERE `run` = 0 ORDER BY `added_date` ASC"; // id
 		//$qq = $wpdb->prepare()
@@ -1174,9 +1377,9 @@ class MyWorks_WC_QBO_Sync_Admin {
 			//$MSQS_QL->add_wc_debug_log( $queue_data, true, true, true );
 			$dt_str = $MSQS_QL->now('Y-m-d H:i:s');
 			$dt_str = base64_encode($dt_str);
-			
+
 			$log_txt = "Queue Sync Run Started\n";
-			
+
 			$ord_log_count = 0;
 			$cus_log_count = 0;
 			$pmt_log_count = 0;
@@ -1186,11 +1389,11 @@ class MyWorks_WC_QBO_Sync_Admin {
 			$vrn_inv_log_count = 0;
 			$rfd_log_count = 0;
 			$cat_log_count = 0;
-			
+
 			$tot_queue_item = count($queue_data);
 			$processed_items = 0;
 			$is_oauth2_refreshed = false;
-			
+
 			// Dynamic delay adjustment based on queue size
 			$dynamic_delay = 2; // Base delay of 2 seconds
 			if($tot_queue_item > 100) {
@@ -1208,7 +1411,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 			$pbos_id_arr = array();
 			foreach($queue_data as $q_dt){
 				$start_time = microtime(true);
-				
+
 				/*Queue Loop Oauth2 Refresh Connection Check*/
 				if(!$is_oauth2_refreshed && $MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection') && $MSQS_QL->check_oauth2_refresh()){
 					$MSQS_QL = new MyWorks_WC_QBO_Sync_QBO_Lib(true,true);					
@@ -1222,10 +1425,39 @@ class MyWorks_WC_QBO_Sync_Admin {
 				
 				$log_type = '';
 				$row_id = $q_dt['id'];
-				$item_type = $q_dt['item_type'];				
+				$item_type = $q_dt['item_type'];
 				$item_id = $q_dt['item_id'];
 				$item_action = $q_dt['item_action'];
 				$woocommerce_hook = $q_dt['woocommerce_hook'];
+
+				// There is no pre-loop cap check any more (see the NOTE at the top of this method),
+				// and every NEW order pushed below increments the monthly count — so earlier queue
+				// items can consume the remaining allowance and a store that queued more orders
+				// than its plan allows re-hits the cap part-way through the drain. Check each item
+				// immediately before its handler rather than once up front: once the
+				// cap is gone the item's own limit guard refuses it and returns false, yet the
+				// loop marks the row run=1 and the end-of-run "DELETE ... WHERE run = 1" purges
+				// it — losing the change. The re-queue attempt cannot save it either, because
+				// real_time_hooks_add_queue dedupes against the row being processed (it matches
+				// on item_type/item_action/item_id regardless of run state).
+				//
+				// Scoped to the actions whose handlers ARE limit-guarded. The others —
+				// PaymentPush (mw_qbo_wc_order_payment), RefundPush, CustomerPush, OrderVoid
+				// (myworks_wc_qbo_order_cancelled) and CategoryPush — contain no
+				// lp_chk_osl_allwd() call, so their handlers succeed regardless of the cap.
+				// Holding those would strand a payment for an invoice that is already in
+				// QuickBooks, leaving the merchant an unpaid invoice until the plan resets.
+				// Note the discriminator has to be item_action, not item_type: 'Invoice' covers
+				// both the guarded OrderPush and the unguarded OrderVoid.
+				//
+				// `continue` rather than `break` so one held order does not stop the payments,
+				// refunds and customers behind it in the same batch. Skipped rows keep run=0.
+				$mw_qbo_sync_osl_guarded_actions = array('OrderPush','ProductPush','VariationPush','InventoryPush','VariationInventoryPush');
+				if(in_array($item_action, $mw_qbo_sync_osl_guarded_actions, true) && !$MSQS_QL->lp_chk_osl_allwd()){
+					$this->mw_qbo_sync_log_osl_limit_once();
+					$osl_limit_stopped_run = true;
+					continue;
+				}
 				
 				$success = 0;
 				$run = 0;
@@ -1258,10 +1490,22 @@ class MyWorks_WC_QBO_Sync_Admin {
 						}
 					}
 					
-					$wpdb->query($wpdb->prepare("UPDATE {$wpdb->prefix}mw_wc_qbo_sync_real_time_sync_queue SET `run` = %d , `success` = %d WHERE `id` = %d",1,$success,$row_id));
+					// The cap can be consumed by a concurrent push while the handler above is mid-flight,
+					// which is then why it refused this item — see mw_qbo_sync_osl_row_run_flag().
+					$osl_run_flag = $this->mw_qbo_sync_osl_row_run_flag($run,$success);
+					if(!$osl_run_flag){
+						$osl_limit_stopped_run = true;
+					}
+					$wpdb->query($wpdb->prepare("UPDATE {$wpdb->prefix}mw_wc_qbo_sync_real_time_sync_queue SET `run` = %d , `success` = %d WHERE `id` = %d",$osl_run_flag,$success,$row_id));
 					
 					#New - Payment before order sync issue
-					if(isset($pbos_id_arr[$item_id])){
+					// Hold the deferred payment too when the order stayed queued. $pbos_id_arr carries a
+					// PaymentPush that arrived BEFORE its OrderPush and was deferred so the invoice lands
+					// first. Pushing it while the order is still queued would apply a payment to an invoice
+					// that was never synced, and marking its row run = 1 would let the end-of-run purge
+					// delete it. Leaving the entry in $pbos_id_arr is harmless — it is per-run state. Both
+					// rows keep run = 0 and drain together once the plan resets.
+					if($osl_run_flag && isset($pbos_id_arr[$item_id])){
 						$qpa_ids[] = $item_id;
 						$pmt_log_count++;
 						$success_p = 0;
@@ -1321,7 +1565,13 @@ class MyWorks_WC_QBO_Sync_Admin {
 					if($this->mw_qbo_wc_product_save($item_id,'Queue')){
 						$success = 1;
 					}
-					$wpdb->query($wpdb->prepare("UPDATE {$wpdb->prefix}mw_wc_qbo_sync_real_time_sync_queue SET `run` = %d , `success` = %d WHERE `id` = %d",1,$success,$row_id));
+					// The cap can be consumed by a concurrent push while the handler above is mid-flight,
+					// which is then why it refused this item — see mw_qbo_sync_osl_row_run_flag().
+					$osl_run_flag = $this->mw_qbo_sync_osl_row_run_flag($run,$success);
+					if(!$osl_run_flag){
+						$osl_limit_stopped_run = true;
+					}
+					$wpdb->query($wpdb->prepare("UPDATE {$wpdb->prefix}mw_wc_qbo_sync_real_time_sync_queue SET `run` = %d , `success` = %d WHERE `id` = %d",$osl_run_flag,$success,$row_id));
 				}
 				
 				// Variation Processing
@@ -1332,7 +1582,13 @@ class MyWorks_WC_QBO_Sync_Admin {
 					if($this->mw_qbo_wc_variation_save($item_id)){
 						$success = 1;
 					}
-					$wpdb->query($wpdb->prepare("UPDATE {$wpdb->prefix}mw_wc_qbo_sync_real_time_sync_queue SET `run` = %d , `success` = %d WHERE `id` = %d",1,$success,$row_id));
+					// The cap can be consumed by a concurrent push while the handler above is mid-flight,
+					// which is then why it refused this item — see mw_qbo_sync_osl_row_run_flag().
+					$osl_run_flag = $this->mw_qbo_sync_osl_row_run_flag($run,$success);
+					if(!$osl_run_flag){
+						$osl_limit_stopped_run = true;
+					}
+					$wpdb->query($wpdb->prepare("UPDATE {$wpdb->prefix}mw_wc_qbo_sync_real_time_sync_queue SET `run` = %d , `success` = %d WHERE `id` = %d",$osl_run_flag,$success,$row_id));
 				}
 				
 				// Refund Processing
@@ -1354,7 +1610,13 @@ class MyWorks_WC_QBO_Sync_Admin {
 					if($this->myworks_wc_qbo_sync_update_stock($item_id)){
 						$success = 1;
 					}
-					$wpdb->query($wpdb->prepare("UPDATE {$wpdb->prefix}mw_wc_qbo_sync_real_time_sync_queue SET `run` = %d , `success` = %d WHERE `id` = %d",1,$success,$row_id));
+					// The cap can be consumed by a concurrent push while the handler above is mid-flight,
+					// which is then why it refused this item — see mw_qbo_sync_osl_row_run_flag().
+					$osl_run_flag = $this->mw_qbo_sync_osl_row_run_flag($run,$success);
+					if(!$osl_run_flag){
+						$osl_limit_stopped_run = true;
+					}
+					$wpdb->query($wpdb->prepare("UPDATE {$wpdb->prefix}mw_wc_qbo_sync_real_time_sync_queue SET `run` = %d , `success` = %d WHERE `id` = %d",$osl_run_flag,$success,$row_id));
 				}
 				
 				// Variation Inventory Processing
@@ -1365,7 +1627,13 @@ class MyWorks_WC_QBO_Sync_Admin {
 					if($this->myworks_wc_qbo_sync_variation_update_stock($item_id)){
 						$success = 1;
 					}
-					$wpdb->query($wpdb->prepare("UPDATE {$wpdb->prefix}mw_wc_qbo_sync_real_time_sync_queue SET `run` = %d , `success` = %d WHERE `id` = %d",1,$success,$row_id));
+					// The cap can be consumed by a concurrent push while the handler above is mid-flight,
+					// which is then why it refused this item — see mw_qbo_sync_osl_row_run_flag().
+					$osl_run_flag = $this->mw_qbo_sync_osl_row_run_flag($run,$success);
+					if(!$osl_run_flag){
+						$osl_limit_stopped_run = true;
+					}
+					$wpdb->query($wpdb->prepare("UPDATE {$wpdb->prefix}mw_wc_qbo_sync_real_time_sync_queue SET `run` = %d , `success` = %d WHERE `id` = %d",$osl_run_flag,$success,$row_id));
 				}				
 				
 				// Category Processing
@@ -1465,8 +1733,23 @@ class MyWorks_WC_QBO_Sync_Admin {
 			}
 		}
 		
+		// Re-arm the trigger when the monthly cap held rows. In real-time mode the queue cron hook
+		// is cleared on every init (:2004), so this flag is the ONLY drain trigger; without this
+		// the held backlog would not drain after the plan resets until some unrelated event
+		// happened to set it again. Those extra runs are not wasted, because the unguarded rows
+		// still process. Writing 'true' is idempotent, so unlike deleting the flag here this can
+		// never clobber a producer that armed it while this run was in progress.
+		// Not gated on $is_forced: a cron-triggered run that holds rows still needs the flag set,
+		// because the store may be in real-time mode where no queue cron exists to retry.
+		if($osl_limit_stopped_run){
+			update_option('mw_wc_qbo_sync_force_queue_run','true');
+		}
+
 		/*Catch-all queue processing (unchanged)*/
-		if($MSQS_QL->option_checked('mw_wc_qbo_sync_ca_ruso_dqs')){
+		// Skipped when the monthly cap held a row above: this block pushes orders that are not
+		// in the queue, so running it after the cap is gone would just burn API calls on pushes
+		// that every downstream guard refuses.
+		if(!$osl_limit_stopped_run && $MSQS_QL->option_checked('mw_wc_qbo_sync_ca_ruso_dqs')){
 			$ord_list = $MSQS_QL->get_qs_catch_all_order_ids();
 			if(is_array($ord_list) && !empty($ord_list)){
 				foreach($ord_list as $ol){
@@ -1904,8 +2187,17 @@ class MyWorks_WC_QBO_Sync_Admin {
 			$MSQS_QL->qbo_functionality_after_pugin_activation();
 		}
 		
-		$this->mw_wc_qbo_enable_big_select_join();
-		
+		// #401 item 1: don't force the SQL_BIG_SELECTS / sql_mode relaxation on plain front-end
+		// (shopper) page views. In admin/AJAX/cron contexts — where the heavy automap / push /
+		// pull / dashboard operations run big-join count queries via raw $wpdb->get_var that
+		// bypass the get_data()/get_row() chokepoint — set it up front. Front-end real-time sync
+		// (thankyou/payment) and REST-triggered sync still get it lazily via get_data()/get_row().
+		// Together this keeps plain page views free of the two SET SESSION round trips while
+		// preserving the relaxed session everywhere a plugin query actually needs it.
+		if ( is_admin() || wp_doing_ajax() || wp_doing_cron() ) {
+			$MSQS_QL->mw_wc_qbo_sync_ensure_big_select_join();
+		}
+
 		if($MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){
 			$this->mw_qbo_sync_rt_queue_cron();
 		}else{
@@ -1920,10 +2212,24 @@ class MyWorks_WC_QBO_Sync_Admin {
 		if(!$MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection') || $MSQS_QL->option_checked('mw_wc_qbo_sync_force_realtime_sync_q')){
 			delete_option('mw_wc_qbo_sync_force_realtime_sync_q');
 			wp_clear_scheduled_hook('mw_qbo_sync_queue_cron_hook');
-			if($MSQS_QL->option_checked('mw_wc_qbo_sync_force_queue_run')){
+			// #401 item 2: only drain the sync queue inline in trusted contexts so an anonymous
+			// shopper never pays QuickBooks API latency while their page renders. The flag stays
+			// set and the next trusted request or WP-Cron run drains it. WP-Cron only runs when
+			// triggered — by normal front-end traffic (WP's pseudo-cron) or a configured server
+			// cron; WooCommerce's Action Scheduler runs on that same trigger, so on a store with
+			// steady traffic or a real server cron the queue keeps draining promptly (with neither
+			// trigger, draining stalls — but that store already shows the "wp-cron not running" notice).
+			// NOTE: is_admin() is also true for admin-ajax.php — including public wp_ajax_nopriv_*
+			// actions — so AJAX must additionally pass a capability check; otherwise any public
+			// admin-ajax request (add-to-cart, etc.) would drain the queue inline on a shopper's
+			// behalf, defeating the purpose here.
+			$mw_qbo_allow_inline_queue = wp_doing_cron()
+				|| ( is_admin() && ! wp_doing_ajax() )
+				|| ( wp_doing_ajax() && current_user_can( 'manage_woocommerce' ) );
+			if($MSQS_QL->option_checked('mw_wc_qbo_sync_force_queue_run') && $mw_qbo_allow_inline_queue){
 				$this->mw_qbo_sync_queue_cron_function_execute(true);
 			}
-		}		
+		}
 		
 		//
 		$this->mw_qbo_sync_rt_deposit_cron();
@@ -2123,10 +2429,20 @@ class MyWorks_WC_QBO_Sync_Admin {
 	public function wc_order_list_custom_footer_js_old(){
 		global $MSQS_QL;
 		$wco_ids = $MSQS_QL->get_session_val('wc_order_id_list',array(),true);
+		$order_prefix = trim($MSQS_QL->get_option('mw_wc_qbo_sync_order_doc_num_prefix'));
+		$is_qb_next_ord_num = $MSQS_QL->option_checked('mw_wc_qbo_sync_use_qb_next_ord_num_iowon') && !$MSQS_QL->get_qbo_company_setting('is_custom_txn_num_allowed');
+		if(!$is_qb_next_ord_num && !empty($order_prefix) && is_array($wco_ids)){
+			$prefixed_ids = array();
+			foreach($wco_ids as $wco_id){
+				$raw = trim($wco_id, "'");
+				$prefixed_ids[] = "'{$order_prefix}{$raw}'";
+			}
+			$wco_ids = array_merge($wco_ids, $prefixed_ids);
+		}
 		if(is_array($wco_ids) && count($wco_ids) && $MSQS_QL->if_show_sync_status(count($wco_ids),200,'order')){
 			//queue changes
 			if($MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){
-				$MSQS_QL = new MyWorks_WC_QBO_Sync_QBO_Lib(true);	
+				$MSQS_QL = new MyWorks_WC_QBO_Sync_QBO_Lib(true);
 			}
 			
 			if(!$MSQS_QL->is_connected()){
@@ -2198,6 +2514,32 @@ class MyWorks_WC_QBO_Sync_Admin {
 	}
 
 	/**
+	 * Whether the current admin screen should load our admin CSS/JS: our own plugin pages,
+	 * plus the WooCommerce order screens where the "QuickBooks Status" order widget and the
+	 * order-list status column render (legacy post-based and HPOS). See issue #401 item 5.
+	 *
+	 * @return bool
+	 */
+	private function mw_wc_qbo_sync_is_asset_screen() {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only screen detection for asset enqueuing, no state change
+		$page = isset( $_GET['page'] ) ? sanitize_text_field( wp_unslash( $_GET['page'] ) ) : '';
+		// Strict prefix match on our registered menu slugs (all are `myworks-wc-qbo-...`:
+		// -sync, -map, -push, -pull, -sync-connection/settings/log/queue/compt/sys/db-fix,
+		// -sync-init). A prefix check (not a substring) excludes unrelated pages such as a
+		// third-party `something-myworks-wc-qbo-x`.
+		if ( strpos( $page, 'myworks-wc-qbo-' ) === 0 ) {
+			return true;
+		}
+		if ( function_exists( 'get_current_screen' ) ) {
+			$screen = get_current_screen();
+			if ( $screen && ! empty( $screen->id ) && in_array( $screen->id, array( 'shop_order', 'edit-shop_order', 'woocommerce_page_wc-orders' ), true ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
 	 * Register the stylesheets for the admin area.
 	 *
 	 * @since    1.0.0
@@ -2216,13 +2558,18 @@ class MyWorks_WC_QBO_Sync_Admin {
 		 * class.
 		 */
 
-		wp_enqueue_style( $this->plugin_name.'-widget', plugin_dir_url( __FILE__ ) . 'css/wc-widget-css.css', array(), $this->version, 'all' );
-		
+		// #401 item 5: the order widget stylesheet only needs to load on our own pages and on
+		// WC order screens (where the QuickBooks Status widget/column render) — not on every
+		// wp-admin page.
+		if ( $this->mw_wc_qbo_sync_is_asset_screen() ) {
+			wp_enqueue_style( $this->plugin_name.'-widget', plugin_dir_url( __FILE__ ) . 'css/wc-widget-css.css', array(), $this->version, 'all' );
+		}
+
 		$query_string = explode('=', sanitize_text_field(wp_unslash($_SERVER['QUERY_STRING'] ?? '')));
 		//echo '<pre>';print_r($query_string);echo '</pre>';
 		if(isset($query_string[1])){
 			if( strpos( $query_string[1], "myworks-wc-qbo" ) !== false ) {				
-			    wp_enqueue_style( $this->plugin_name, plugin_dir_url( __FILE__ ) . 'css/myworks-wc-qbo-sync-admin.css', array(), $this->version, 'all' );
+			    wp_enqueue_style( $this->plugin_name, plugin_dir_url( __FILE__ ) . 'css/myworks-wc-qbo-sync-admin.css', array(), filemtime( plugin_dir_path( __FILE__ ) . 'css/myworks-wc-qbo-sync-admin.css' ), 'all' );
 			}
 			
 			if( strpos( $query_string[1], "myworks-wc-qbo-sync-connection" ) !== false ) {				
@@ -2251,7 +2598,11 @@ class MyWorks_WC_QBO_Sync_Admin {
 		 * class.
 		 */
 
-		wp_enqueue_script( $this->plugin_name, plugin_dir_url( __FILE__ ) . 'js/myworks-wc-qbo-sync-admin.js', array( 'jquery' ), $this->version, false );
+		// #401 item 5: our admin JS (license form, settings tabs, the sync-status popUpWindow
+		// used by the order widget) is only needed on our own pages and WC order screens.
+		if ( $this->mw_wc_qbo_sync_is_asset_screen() ) {
+			wp_enqueue_script( $this->plugin_name, plugin_dir_url( __FILE__ ) . 'js/myworks-wc-qbo-sync-admin.js', array( 'jquery' ), $this->version, false );
+		}
 
 	}
 	
@@ -2262,8 +2613,6 @@ class MyWorks_WC_QBO_Sync_Admin {
 	 */
 	public function create_admin_menus() {
 		if(!class_exists('WooCommerce')) return;
-		
-		if(!current_user_can('manage_woocommerce') && !current_user_can('view_woocommerce_report')) return false;
 		
 		global $MSQS_QL;
 		/**
@@ -2293,7 +2642,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 		add_menu_page( 
 			__( 'MyWorks Sync</br><span style="font-size:10px;">QuickBooks Online</span>', 'mw_wc_qbo_sync' ),
 			__( 'MyWorks Sync</br><span style="font-size:10px;">QuickBooks Online</span>', 'mw_wc_qbo_sync' ), 
-			'read', 
+			'manage_woocommerce', 
 			'myworks-wc-qbo-sync', 
 			array($this, 'qbo_admin_menu_sync'),
 			plugin_dir_url( __FILE__ ) . 'image/menu-icon-sync.png', 
@@ -2304,7 +2653,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 			'myworks-wc-qbo-sync', 
 			__( 'Dashboard', 'mw_wc_qbo_sync' ),
 			__( 'Dashboard', 'mw_wc_qbo_sync' ),
-			'read',
+			'manage_woocommerce',
 			'myworks-wc-qbo-sync',
 			array($this, 'qbo_admin_menu_sync')
 		);
@@ -2318,7 +2667,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 					'myworks-wc-qbo-sync', 
 					__( 'Queue', 'mw_wc_qbo_sync' ),
 					sprintf( __( 'Queue(%s)', 'mw_wc_qbo_sync' ), $qc ),
-					'read',
+					'manage_woocommerce',
 					'myworks-wc-qbo-sync-queue',
 					array($this, 'qbo_admin_sync_queue_submenu')
 				);
@@ -2330,7 +2679,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 			'myworks-wc-qbo-sync', 
 			__( 'Connection', 'mw_wc_qbo_sync' ),
 			__( 'Connection', 'mw_wc_qbo_sync' ),
-			'read',
+			'manage_woocommerce',
 			'myworks-wc-qbo-sync-connection',
 			array($this, 'qbo_admin_sync_connection_submenu')
 		);
@@ -2342,7 +2691,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 				'myworks-wc-qbo-sync', 
 				__( 'Settings', 'mw_wc_qbo_sync' ),
 				__( 'Settings', 'mw_wc_qbo_sync' ),
-				'read',
+				'manage_woocommerce',
 				'myworks-wc-qbo-sync-settings',
 				array($this, 'qbo_admin_sync_settings_submenu')
 			);
@@ -2352,7 +2701,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 				'myworks-wc-qbo-sync', 
 				__( 'Log', 'mw_wc_qbo_sync' ),
 				__( 'Log', 'mw_wc_qbo_sync' ),
-				'read',
+				'manage_woocommerce',
 				'myworks-wc-qbo-sync-log',
 				array($this, 'qbo_admin_sync_log_submenu')
 			);
@@ -2362,7 +2711,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 				'myworks-wc-qbo-sync', 
 				__( 'Map', 'mw_wc_qbo_sync' ),
 				__( 'Map', 'mw_wc_qbo_sync' ),
-				'read',
+				'manage_woocommerce',
 				'myworks-wc-qbo-map',
 				array($this, 'qbo_admin_menu_map')
 			);
@@ -2372,7 +2721,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 				'myworks-wc-qbo-sync', 
 				__( 'Push', 'mw_wc_qbo_sync' ),
 				__( 'Push', 'mw_wc_qbo_sync' ),
-				'read',
+				'manage_woocommerce',
 				'myworks-wc-qbo-push',
 				array($this, 'qbo_admin_menu_push')
 			);
@@ -2384,7 +2733,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 					'myworks-wc-qbo-sync', 
 					__( 'Pull', 'mw_wc_qbo_sync' ),
 					__( 'Pull', 'mw_wc_qbo_sync' ),
-					'read',
+					'manage_woocommerce',
 					'myworks-wc-qbo-pull',
 					array($this, 'qbo_admin_menu_pull')
 				);			
@@ -2396,7 +2745,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 				'myworks-wc-qbo-sync', 
 				__( 'System Info', 'mw_wc_qbo_sync' ),
 				__( 'System Info', 'mw_wc_qbo_sync' ),
-				'read',
+				'manage_woocommerce',
 				'myworks-wc-qbo-sync-sys',
 				array($this, 'qbo_admin_menu_sync_sys')
 			);
@@ -2406,7 +2755,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 					'myworks-wc-qbo-sync',
 					__( 'Database Fix', 'mw_wc_qbo_sync' ),
 					__( 'Database Fix', 'mw_wc_qbo_sync' ),
-					'read',
+					'manage_woocommerce',
 					'myworks-wc-qbo-sync-db-fix',
 					array($this, 'qbo_admin_menu_sync_db_fix_live_inatall')
 				);
@@ -2416,7 +2765,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 				'myworks-wc-qbo-sync', 
 				__( 'Compatibility', 'mw_wc_qbo_sync' ),
 				__( 'Compatibility', 'mw_wc_qbo_sync' ),
-				'read',
+				'manage_woocommerce',
 				'myworks-wc-qbo-sync-compt',
 				array($this, 'qbo_admin_menu_sync_compt')
 			);
@@ -2452,7 +2801,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 		return $columns;
 	}
 	
-	public function custom_orders_list_column_content( $column ){
+	public function custom_orders_list_column_content( $column, $post_id = 0 ){
 		global $MSQS_QL;			
 		global $post, $woocommerce, $the_order;
 		
@@ -2469,6 +2818,12 @@ class MyWorks_WC_QBO_Sync_Admin {
 					$order_id = (int) $post->ID;
 				}
 			}
+		}
+
+		// Fall back to the post ID WordPress passes as the second argument. The hook is
+		// registered with accepted_args 2, but this callback used to declare only one.
+		if(!$order_id && $post_id){
+			$order_id = (int) $post_id;
 		}
 		
 		$ord_no = $order_id;
@@ -2493,16 +2848,20 @@ class MyWorks_WC_QBO_Sync_Admin {
 			if(!empty($wc_inv_no)){
 				$ord_no = $wc_inv_no;
 			}
+			$order_prefix = trim($MSQS_QL->get_option('mw_wc_qbo_sync_order_doc_num_prefix'));
+			if(!empty($order_prefix)){
+				$ord_no = $order_prefix . $ord_no;
+			}
 		}
-		
+
 		switch ( $column ){
-			case 'mw_qbo_sync_inv_status' :					
+			case 'mw_qbo_sync_inv_status' :
 				if($order_id){
 					#$_SESSION[$MSQS_QL->session_prefix.'wc_order_id_list'][] = $order_id;
 					$e_woil = (array) $MSQS_QL->get_session_val('wc_order_id_list',array());
 					$e_woil[] = $order_id;
 					$MSQS_QL->set_session_val('wc_order_id_list',$e_woil);
-					
+
 					$l_img = esc_url(plugins_url('myworks-woo-sync-for-quickbooks-online/assets/loading.gif'));
 					echo '
 					<span id="ph_inv_ss_'.esc_attr(md5($ord_no)).'" class="ph_inv_ss mw_qbo_sync_status_span mqsss">
@@ -2510,11 +2869,11 @@ class MyWorks_WC_QBO_Sync_Admin {
 					</span>
 					';
 				}
-				
+
 				break;
 		}
 	}
-	
+
 	/**
 	 * HPOS compatible version of custom_orders_list_column_content
 	 */
@@ -2554,8 +2913,12 @@ class MyWorks_WC_QBO_Sync_Admin {
 			if(!empty($wc_inv_no)){
 				$ord_no = $wc_inv_no;
 			}
+			$order_prefix = trim($MSQS_QL->get_option('mw_wc_qbo_sync_order_doc_num_prefix'));
+			if(!empty($order_prefix)){
+				$ord_no = $order_prefix . $ord_no;
+			}
 		}
-		
+
 		switch ( $column ){
 			case 'mw_qbo_sync_inv_status' :
 				if($order_id){
@@ -2563,7 +2926,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 					$e_woil = (array) $MSQS_QL->get_session_val('wc_order_id_list',array());
 					$e_woil[] = $order_id;
 					$MSQS_QL->set_session_val('wc_order_id_list',$e_woil);
-					
+
 					$l_img = esc_url(plugins_url('myworks-woo-sync-for-quickbooks-online/assets/loading.gif'));
 					echo '
 					<span id="ph_inv_ss_'.esc_attr(md5($ord_no)).'" class="ph_inv_ss mw_qbo_sync_status_span mqsss">
@@ -2647,9 +3010,18 @@ class MyWorks_WC_QBO_Sync_Admin {
 		global $MSQS_QL, $theorder;
 		
 		if($MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){
-			$MSQS_QL = new MyWorks_WC_QBO_Sync_QBO_Lib(true);	
+			$MSQS_QL = new MyWorks_WC_QBO_Sync_QBO_Lib(true);
 		}
-		
+
+		# Everything below queries QuickBooks. While the breaker is open those calls
+		# would each stall the order screen, so say so and stop - "Not Connected"
+		# would be wrong and would send the user off to re-authorise for nothing.
+		# Refs #425.
+		if(function_exists('mw_wc_qbo_sync_api_is_down') && mw_wc_qbo_sync_api_is_down('qbo')){
+			echo '<p>'.esc_html__('QuickBooks is not responding right now. Sync status will reappear automatically once the connection recovers.', 'mw_wc_qbo_sync').'</p>';
+			return;
+		}
+
 		if(!$MSQS_QL->is_connected()){
 			echo '<p>QuickBooks Not Connected</p>';
 			return;
@@ -2660,9 +3032,10 @@ class MyWorks_WC_QBO_Sync_Admin {
 		}
 
 		$order = $theorder;
-		
+
 		//30-05-2017
 		$order_id = $order->get_id();
+		$wc_order_id = $order_id; // Store original WC order ID for PDF URL
 		$is_qbosa_sr = $MSQS_QL->is_order_sync_as_sales_receipt($order_id);
 		$is_qbosa_est = $MSQS_QL->is_order_sync_as_estimate($order_id);
 		
@@ -2694,7 +3067,19 @@ class MyWorks_WC_QBO_Sync_Admin {
 		
 		$wco_map_data_arr = array();
 		if($order_id){
-			$wco_map_data_arr = $MSQS_QL->get_push_invoice_map_data(array("'{$order_id}'","'S-{$order_id}'","'OS-{$order_id}'"),$is_qbosa_sr,$is_qbosa_est);
+			# The PDF authorisation check rebuilds this same candidate list in
+			# MyWorks_WC_QBO_Sync_QBO_Lib::get_order_qbo_doc_numbers(). Change both together:
+			# if they drift, this screen renders a PDF link the check then refuses. Refs #419
+			$lookup_ids = array("'{$order_id}'", "'S-{$order_id}'", "'OS-{$order_id}'");
+			if(!$is_qb_next_ord_num){
+				$order_prefix = trim($MSQS_QL->get_option('mw_wc_qbo_sync_order_doc_num_prefix'));
+				if(!empty($order_prefix)){
+					$lookup_ids[] = "'{$order_prefix}{$order_id}'";
+					$lookup_ids[] = "'{$order_prefix}S-{$order_id}'";
+					$lookup_ids[] = "'{$order_prefix}OS-{$order_id}'";
+				}
+			}
+			$wco_map_data_arr = $MSQS_QL->get_push_invoice_map_data($lookup_ids,$is_qbosa_sr,$is_qbosa_est);
 		}
 		
 		//$MSQS_QL->_p($wco_map_data_arr);
@@ -2703,9 +3088,17 @@ class MyWorks_WC_QBO_Sync_Admin {
 		}		
 		
 		$is_inv_sr = false;
+		# The entity get_push_invoice_map_data() above actually queried, carried through to the
+		# PDF link's type. It used to be re-derived there from $is_qbosa_sr alone, which is a
+		# narrower test than the one that picked the entity: with the store-wide "as Sales
+		# Receipt" option on and Per Gateway/Per Role mapping this order back to Invoice, the
+		# link carried a SalesReceipt id with no type, so the endpoint authorised it against
+		# Invoice and refused a valid order. Refs #433
+		$pdf_type = '';
 		if(is_array($wco_map_data_arr) && count($wco_map_data_arr)){
 			if($MSQS_QL->option_checked('mw_wc_qbo_sync_order_as_sales_receipt') || $is_qbosa_sr){
 				$is_inv_sr = true;
+				$pdf_type = 'SalesReceipt';
 				$qbo_href = $MSQS_QL->get_push_qbo_view_href('SalesReceipt',$wco_map_data_arr[0]['Id']);
 				$ie_title = 'QuickBooks SalesReceipt Id #'.$wco_map_data_arr[0]['Id'].' - Click to view it in QuickBooks Online';
 			}elseif($MSQS_QL->option_checked('mw_wc_qbo_sync_order_as_estimate') || $is_qbosa_est){
@@ -2751,8 +3144,14 @@ class MyWorks_WC_QBO_Sync_Admin {
 			if($is_inv_sr){
 				$pdf_href = get_site_url(null,'index.php?mw_qbo_sync_public_get_user_invoice_pdf=1&id=');
 				$pdf_href.= $wco_map_data_arr[0]['Id'];
-				if($is_qbosa_sr){
-					$pdf_href.= '&type=SalesReceipt';
+				$pdf_href.= '&order_id=' . $wc_order_id; // Pass WC order ID to get customer from order
+				# Carry the order key so the link keeps working outside an admin session. Refs #419
+				$pdf_order_obj = wc_get_order($wc_order_id);
+				if($pdf_order_obj){
+					$pdf_href.= '&key=' . rawurlencode($pdf_order_obj->get_order_key());
+				}
+				if('' !== $pdf_type){
+					$pdf_href.= '&type=' . rawurlencode($pdf_type);
 				}
 				
 				$pdf_title = 'View/Save as PDF';
@@ -3136,7 +3535,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 		$a_style = '';
 		
 		$query = 'disable_qbo_setup_admin_d_paypal_notice=true';
-		$current_page = (isset($_SERVER['HTTPS']) ? "https" : "http") . "://" . (isset($_SERVER['HTTP_HOST']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_HOST'])) : 'localhost') . (isset($_SERVER['REQUEST_URI']) ? sanitize_text_field(wp_unslash($_SERVER['REQUEST_URI'])) : '');
+		$current_page = (is_ssl() ? "https" : "http") . "://" . (isset($_SERVER['HTTP_HOST']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_HOST'])) : 'localhost') . (isset($_SERVER['REQUEST_URI']) ? sanitize_text_field(wp_unslash($_SERVER['REQUEST_URI'])) : '');
 		$parsedUrl = parse_url($current_page);
 		if ($parsedUrl['path'] == null) {
 			$current_page .= '/';
@@ -3152,7 +3551,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 		$a_style = '';
 		if($crn_msg_co){
 			$query = 'disable_qbo_setup_admin_cron_notice=true';
-			$current_page = (isset($_SERVER['HTTPS']) ? "https" : "http") . "://" . (isset($_SERVER['HTTP_HOST']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_HOST'])) : 'localhost') . (isset($_SERVER['REQUEST_URI']) ? sanitize_text_field(wp_unslash($_SERVER['REQUEST_URI'])) : '');
+			$current_page = (is_ssl() ? "https" : "http") . "://" . (isset($_SERVER['HTTP_HOST']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_HOST'])) : 'localhost') . (isset($_SERVER['REQUEST_URI']) ? sanitize_text_field(wp_unslash($_SERVER['REQUEST_URI'])) : '');
 			$parsedUrl = parse_url($current_page);
 			if ($parsedUrl['path'] == null) {
 				$current_page .= '/';
@@ -3186,25 +3585,25 @@ class MyWorks_WC_QBO_Sync_Admin {
 		
 		if($enable_refresh_data){
 			$qr_log = "Quick Refresh Sync Started\n";				
-			$customer_added = (int) $MSQS_QL->quick_refresh_qbo_customers();
-			$product_added = (int) $MSQS_QL->quick_refresh_qbo_products();
+			$customer_added = $MSQS_QL->quick_refresh_qbo_customers();
+			$product_added = $MSQS_QL->quick_refresh_qbo_products();
 			
-			$qr_log.= "Total Customer Added: {$customer_added}\n";
-			$qr_log.= "Total Product Added: {$product_added}\n";
+			// false means that list was left as it was and a Quick Refresh Failed row says why.
+			// Logging it as "0 added" with a success status read as a refresh that found nothing. Refs #466
+			$qr_failed = ( false === $customer_added || false === $product_added );
+			$qr_log.= 'Total Customer Added: '.( false === $customer_added ? 'not refreshed, see Quick Refresh Failed' : (int) $customer_added )."\n";
+			$qr_log.= 'Total Product Added: '.( false === $product_added ? 'not refreshed, see Quick Refresh Failed' : (int) $product_added )."\n";
 			
 			$qr_log.= "Quick Refresh Sync Ended";
-			$MSQS_QL->save_log('Quick Refresh Sync',$qr_log,'Cron',2);
+			$MSQS_QL->save_log('Quick Refresh Sync',$qr_log,'Cron',( $qr_failed ? 0 : 2 ));
 		}
 		
 	}
 	
-	public function mw_wc_qbo_enable_big_select_join(){
-		global $wpdb;
-		// These are system configuration queries that don't involve user input
-		$wpdb->query('SET SESSION SQL_BIG_SELECTS = 1');
-		$wpdb->query("SET SESSION sql_mode=(SELECT REPLACE(@@sql_mode,'ONLY_FULL_GROUP_BY',''))");
-	}
-	
+	// #401 item 1: mw_wc_qbo_enable_big_select_join() removed — the SQL_BIG_SELECTS / sql_mode
+	// relaxation now runs lazily once per request via
+	// MyWorks_WC_QBO_Sync_QBO_Lib::mw_wc_qbo_sync_ensure_big_select_join() (get_data/get_row).
+
 	public static function mw_wc_qbo_get_service_id(){
 		global $MSQS_QL;
 		$mw_wc_qbo_service_id = $MSQS_QL->get_option('mw_wc_qbo_sync_service_id');
@@ -3766,6 +4165,16 @@ class MyWorks_WC_QBO_Sync_Admin {
 					//require_once plugin_dir_path( __FILE__ ) . 'partials/myworks-wc-qbo-sync-init.php';
 					require_once plugin_dir_path( __FILE__ ) . 'partials/myworks-wc-qbo-sync-init-new.php';
 				}
+
+				// Show sync limit notice on all MyWorks sync pages when monthly limit is reached.
+				if(!$MSQS_QL->lp_chk_osl_allwd()){
+					$connection_url = admin_url('admin.php?page=myworks-wc-qbo-sync-connection');
+					echo '<div class="notice notice-warning"><p><strong>' . esc_html__('MyWorks Sync — Monthly Order Sync Limit Reached', MW_QBO_SYNC_EXT_DOMAIN) . '</strong><br>' .
+						sprintf(
+							esc_html__('Order, product and inventory syncing is paused. Activity for sync types that have real-time push enabled is still being added to the queue and will sync automatically when your plan resets next month — anything else will need a manual push. %s', MW_QBO_SYNC_EXT_DOMAIN),
+							'<a href="' . esc_url($connection_url) . '">' . esc_html__('Manage your plan', MW_QBO_SYNC_EXT_DOMAIN) . '</a>'
+						) . '</p></div>';
+				}
 			}
 		}
 	}
@@ -3908,6 +4317,20 @@ class MyWorks_WC_QBO_Sync_Admin {
 					}
 				}
 				
+				if($k == $wpdb->prefix.'mw_wc_qbo_sync_qbo_items'){
+					if(!array_key_exists("mpn",$v)){
+						// Unused. It was added to cache the QuickBooks item's ManPartNum, before
+						// testing showed QuickBooks Online accepts that field and discards it, so
+						// nothing writes or reads this column now. The ALTER stays because
+						// cur_db_version is already past it on live installs: dropping it here would
+						// leave upgraded and fresh installs with different schemas. Refs #464
+						$qi_tbl = esc_sql( $wpdb->prefix . 'mw_wc_qbo_sync_qbo_items' );
+						// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.DirectDatabaseQuery.SchemaChange, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- ALTER TABLE for migration; table name is $wpdb->prefix plus a literal suffix, escaped with esc_sql() above
+						$wpdb->query( "ALTER TABLE `{$qi_tbl}` ADD `mpn` VARCHAR(255) NOT NULL DEFAULT '' AFTER `sku`;" );
+						$is_db_updated = true;
+					}
+				}
+				
 				if($k == $wpdb->prefix.'mw_wc_qbo_sync_wq_cf_map'){
 					if(!array_key_exists("ext_data",$v)){
 						$wpdb->query("ALTER TABLE `{$wpdb->prefix}mw_wc_qbo_sync_wq_cf_map` ADD `ext_data` TEXT NOT NULL AFTER `qb_field`;");
@@ -3998,7 +4421,20 @@ class MyWorks_WC_QBO_Sync_Admin {
 			
 			update_option('mw_wc_qbo_sync_is_oauth2_db_change_applied','true');
 		}
-		
+
+		// Create promo_code_product_map table if it doesn't exist (for upgrades from older versions).
+		$promo_table = $wpdb->prefix . 'mw_wc_qbo_sync_promo_code_product_map';
+		if( $wpdb->get_var( $wpdb->prepare( "SHOW TABLES LIKE %s", $promo_table ) ) !== $promo_table ) {
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name constructed from $wpdb->prefix (safe)
+			$wpdb->query( "CREATE TABLE IF NOT EXISTS `{$promo_table}` (
+			`id` int(11) NOT NULL AUTO_INCREMENT,
+			`promo_id` int(11) NOT NULL,
+			`qbo_product_id` int(11) NOT NULL,
+			`class_id` VARCHAR( 255 ) NOT NULL,
+			PRIMARY KEY (`id`)
+			)" );
+		}
+
 		update_option('mw_wc_qbo_sync_cur_db_version',$this->cur_db_version);
 	}
 	
@@ -4144,50 +4580,8 @@ class MyWorks_WC_QBO_Sync_Admin {
 				
 				//MyWorks_WC_QBO_Sync_Admin::db_checker($current_version,$old_version);				
 
-				$url = get_bloginfo('url');
-				$company = get_bloginfo('name');
-				$email = get_bloginfo('admin_email');
-				$license_key = $MSQS_QL->get_option('mw_wc_qbo_sync_license');
-				
-				// Peter disabled 06/26/17
-				/*
-				$message = "<b>WooCommerce Sync for QuickBooks Online</b></br>";
-			    $message .= "</br>";
-			    $message .= "<b>License Key:</b> " . $license_key ."</br>";
-			    $message .= "</br>";
-			    $message .= "<b>Old Version:</b> " . $old_version ."</br>";
-			    $message .= "<b>New Version:</b> " . $current_version . "</br>";
-			    $message .= "</br>";
-			    $message .= "<b>Company:</b> " .$company ."</br>";
-				$message .= "<b>Email:</b> " .$email ."</br>";
-				$message .= "<b>WooCommerce URL:</b> " .$url ."</br>";
-				
-				$headers = array(
-					'MIME-Version: 1.0',
-					'Content-type:text/html;charset=UTF-8',
-				);		
-				
-				$to = 'notifications@myworks.design';
-
-				wp_mail($to, 'Upgrade - WooCommerce Sync', $message, $headers);
-				*/
-				
-				$post_url = 'https://myworks.design/dashboard/api/dashboard/product/saveModule';
-				
-				$params = array(
-					'api_version'=>'0.1',
-					'result_type'=>'json',
-					'process'=>'upgrade',
-					'licensekey'=>$license_key,
-					'version'=>$current_version,	
-					'company'=>$company,
-					'email'=>$email,
-					'system_url'=>$url
-				);
-
-			    $ch = curl_init();
-			    curl_setopt($ch, CURLOPT_URL, $post_url); curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1); curl_setopt($ch, CURLOPT_PROXYPORT, 3128); curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2); curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, 1); curl_setopt($ch, CURLOPT_POST, true); curl_setopt($ch, CURLOPT_POSTFIELDS, $params); $response = curl_exec($ch);
-			    curl_close($ch);
+				// Upgrade notification email (2017) and myworks.design saveModule
+				// upgrade ping removed 2026-07 - endpoint retired (Refs #385).
 
 				update_option('mw_qbo_sync_last_updated_version',$current_version);
 			}
@@ -4221,6 +4615,20 @@ class MyWorks_WC_QBO_Sync_Admin {
 	}
 	
 	public function mw_qbo_wc_variation_save($post_id='', $post=''){
+
+		// A pull writing a product through the WooCommerce CRUD fires the save hooks that land
+		// here. Pushing it back would re-export the item that is being imported, and the pull
+		// saves the mapping after that write, so the push would find none and could create a
+		// duplicate QuickBooks item. The second test catches the variable parent WooCommerce
+		// syncs on 'shutdown' after a variation was written, which happens once the flag has
+		// been cleared. Direct edits in WooCommerce are unaffected. Refs #464
+		if(MyWorks_WC_QBO_Sync_QBO_Lib::$mw_qbo_sync_pull_writing_product){
+			return false;
+		}
+
+		if(!is_array($post_id) && (int) $post_id && in_array((int) $post_id,MyWorks_WC_QBO_Sync_QBO_Lib::$mw_qbo_sync_pull_deferred_parents,true)){
+			return false;
+		}
 		if(!class_exists('WooCommerce')) return;
 		global $MSQS_QL;
 		global $wpdb;
@@ -4231,10 +4639,22 @@ class MyWorks_WC_QBO_Sync_Admin {
 				$MSQS_QL->real_time_hooks_add_queue('Variation',$post_id,'VariationPush',':mw_qbo_wc_variation_save');
 			}
 		}
-		
-		
+
 		if(!$MSQS_QL->is_connected()){return;}
-		
+
+		// Stop real-time variation sync when monthly order sync limit is reached; queue instead.
+		if(!is_array($post_id) && !$MSQS_QL->lp_chk_osl_allwd()){
+			if($MSQS_QL->check_if_real_time_push_enable_for_item('Variation')){
+				$MSQS_QL->real_time_hooks_add_queue('Variation',$post_id,'VariationPush','mw_osl_limit:mw_qbo_wc_variation_save');
+				// Arm the drain trigger. Unlike the queue-mode branch above — which runs under
+				// mw_wc_qbo_sync_pause_up_qbo_conection, where a scheduled cron drains the queue —
+				// this cap path also fires in real-time mode, and there the queue cron hook is
+				// cleared on every init so this flag is the ONLY thing that will drain the row.
+				update_option('mw_wc_qbo_sync_force_queue_run','true');
+			}
+			return false;
+		}
+
 		if ($MSQS_QL->get_option('mw_qbo_sync_activation_redirect')!='true') {
 			return false;
 		}
@@ -4370,6 +4790,20 @@ class MyWorks_WC_QBO_Sync_Admin {
 	
 	public function mw_qbo_wc_product_save($post_id='', $source=''){
 
+		// A pull writing a product through the WooCommerce CRUD fires the save hooks that land
+		// here. Pushing it back would re-export the item that is being imported, and the pull
+		// saves the mapping after that write, so the push would find none and could create a
+		// duplicate QuickBooks item. The second test catches the variable parent WooCommerce
+		// syncs on 'shutdown' after a variation was written, which happens once the flag has
+		// been cleared. Direct edits in WooCommerce are unaffected. Refs #464
+		if(MyWorks_WC_QBO_Sync_QBO_Lib::$mw_qbo_sync_pull_writing_product){
+			return false;
+		}
+
+		if(!is_array($post_id) && (int) $post_id && in_array((int) $post_id,MyWorks_WC_QBO_Sync_QBO_Lib::$mw_qbo_sync_pull_deferred_parents,true)){
+			return false;
+		}
+
 		if(!class_exists('WooCommerce')) return;
 		global $MSQS_QL;
 		global $wpdb;
@@ -4385,13 +4819,40 @@ class MyWorks_WC_QBO_Sync_Admin {
 				$MSQS_QL->real_time_hooks_add_queue('Product',$post_id,'ProductPush','woocommerce_process_product_meta:mw_qbo_wc_product_save');
 			}
 		}
-		
+
 		if(!$MSQS_QL->is_connected()){return;}
+
+		// Called from the queue drain ($source = 'Queue'): re-check the cap, but do NOT enqueue —
+		// the row being processed already exists and real_time_hooks_add_queue() would dedupe
+		// against it. Returning false lets the drain's mw_qbo_sync_osl_row_run_flag() keep that row
+		// at run = 0 instead of purging it. This branch is needed because the guard below is
+		// skipped for the drain (empty($source) is false) and, unlike the order path, there is no
+		// cap check further down either: lp_chk_osl_allwd() appears only in the ORDER sync
+		// functions (AddInvoice/AddSalesReceipt/AddEstimate/AddPurchaseOrder), never in
+		// AddProduct()/UpdateProduct(). Without this, a product queued before the cap was reached
+		// syncs straight past it whenever the allowance is consumed after the drain's pre-check.
+		// Manual pushes are unaffected: they pass $post_id as an array, so !is_array() is false.
+		// Test for 'Queue' exactly: the WooCommerce product hooks are registered with 2 args and
+		// pass a WP_Post / WC_Product as $source, so empty($source) never identified a real-time call.
+		if ( ! is_array( $post_id ) && 'Queue' === $source && ! $MSQS_QL->lp_chk_osl_allwd() ) {
+			return false;
+		}
+
+		// Stop real-time product sync when monthly order sync limit is reached; queue instead.
+		if ( ! is_array( $post_id ) && 'Queue' !== $source && ! $MSQS_QL->lp_chk_osl_allwd() ) {
+			if($MSQS_QL->check_if_real_time_push_enable_for_item('Product')){
+				$MSQS_QL->real_time_hooks_add_queue('Product',$post_id,'ProductPush','mw_osl_limit:mw_qbo_wc_product_save');
+				// Arm the drain trigger — see mw_qbo_wc_variation_save() for why the queue-mode
+				// branch above does not need it but this cap path does.
+				update_option('mw_wc_qbo_sync_force_queue_run','true');
+			}
+			return false;
+		}
 
 		if ($MSQS_QL->get_option('mw_qbo_sync_activation_redirect')!='true') {
 			//return false;
 		}
-		
+
 		if(is_array($post_id)){
 			$product_id = (int) $post_id['product_id'];
 			$manual = true;
@@ -4662,7 +5123,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 						
 						$yith_gift_card_no = '';
 						if(isset($p_order_data['_ywgc_applied_gift_cards']) && !empty($p_order_data['_ywgc_applied_gift_cards'])){
-							$_ywgc_applied_gift_cards = @unserialize($p_order_data['_ywgc_applied_gift_cards']);
+							$_ywgc_applied_gift_cards = maybe_unserialize( $p_order_data['_ywgc_applied_gift_cards'] );
 							if(is_array($_ywgc_applied_gift_cards) && !empty($_ywgc_applied_gift_cards)){
 								foreach($_ywgc_applied_gift_cards as $ygc_k => $ygc_v){
 									$yith_gift_card_no = $ygc_k;
@@ -4703,10 +5164,36 @@ class MyWorks_WC_QBO_Sync_Admin {
 			
 			//$MSQS_QL->_p($payment_data);
 			if(empty($payment_data)){
-				if($manual){
-					$MSQS_QL->save_log('Export Payment Error #'.$payment_id,'Woocommerce payment info not found!','Payment',0);
-				}else{				
-					$MSQS_QL->save_log('Export Payment Error for Order #'.$ord_id_num,'Woocommerce payment info not found!','Payment',0);					
+				// Only show error if payment method is enabled in mapping settings
+				// Get payment method from the order to check if it's enabled
+				if ($this->is_hpos_enabled()) {
+					$order_obj = wc_get_order($order_id);
+					$_payment_method = $order_obj ? $order_obj->get_payment_method() : '';
+					$_order_currency = $order_obj ? $order_obj->get_currency() : '';
+				} else {
+					$_payment_method = get_post_meta($order_id, '_payment_method', true);
+					$_order_currency = get_post_meta($order_id, '_order_currency', true);
+				}
+
+				// Check if payment method is enabled in the mapping settings
+				if(!empty($_payment_method)){
+					if($MSQS_QL->wacs_base_cur_enabled()){
+						$base_currency = get_woocommerce_currency();
+						$pm_map_data = $MSQS_QL->get_mapped_payment_method_data($_payment_method,$base_currency);
+					}else{
+						$pm_map_data = $MSQS_QL->get_mapped_payment_method_data($_payment_method,$_order_currency);
+					}
+					$enable_payment = (int) $MSQS_QL->get_array_isset($pm_map_data,'enable_payment',0);
+
+					// Only log error if payment method is enabled
+					if($enable_payment){
+						if($manual){
+							$MSQS_QL->save_log('Export Payment Error #'.$payment_id,'No payment synced to QuickBooks, as the WooCommerce order information is missing a payment method, transaction ID, or payment date.','Payment',0);
+						}else{
+							$MSQS_QL->save_log('Export Payment Error for Order #'.$ord_id_num,'No payment synced to QuickBooks, as the WooCommerce order information is missing a payment method, transaction ID, or payment date.','Payment',0);
+						}
+					}
+					// If payment method is disabled, return silently without error
 				}
 				return false;
 			}
@@ -4871,9 +5358,11 @@ class MyWorks_WC_QBO_Sync_Admin {
 			$user_info = get_userdata($user_id);
 			
 			//
-			if($is_wacs_satoc && isset($user_info->roles) && is_array($user_info->roles)){
+			if($is_wacs_satoc && isset($user_info->roles) && is_array($user_info->roles) && !empty($user_info->roles)){
 				$qb_cs = false;
-				$wur = $user_info->roles[0];
+				# is_array() does not prove index 0 exists; a user with no assigned role hit an
+				# undefined offset here. reset() takes the first element whatever its key.
+				$wur = reset($user_info->roles);
 				$wacs_satoc_skip_c_roles = explode(',',$wacs_satoc_skip_c_roles);				
 				if(!empty($wur) && is_array($wacs_satoc_skip_c_roles) && count($wacs_satoc_skip_c_roles)){
 					if(in_array($wur,$wacs_satoc_skip_c_roles)){
@@ -4892,8 +5381,8 @@ class MyWorks_WC_QBO_Sync_Admin {
 			# New
 			if($MSQS_QL->option_checked('mw_wc_qbo_sync_all_order_to_customer')){				
 				$wc_user_role = '';
-				if(isset($user_data->roles) && is_array($user_data->roles)){
-					$wc_user_role = $user_data->roles[0];
+				if(isset($user_info->roles) && is_array($user_info->roles) && !empty($user_info->roles)){
+					$wc_user_role = reset($user_info->roles);
 				}
 				
 				$io_cs = true;
@@ -5139,15 +5628,21 @@ class MyWorks_WC_QBO_Sync_Admin {
 					// Dynamically populate refund meta based on mapping
 					foreach ( $meta_key_to_props as $meta_key => $prop_key ) {
 						$value = $refund_hpos_data[ $prop_key ] ?? '';
+
+						// Convert boolean to yes/no string for legacy compatibility
+						if ( $meta_key === '_prices_include_tax' ) {
+							$value = $value ? 'yes' : 'no';
+						}
+
 						$refund_meta[ $meta_key ] = array( $value );
 					}
 
-					// Add refund-specific fields
+					// Add refund-specific fields - convert to strings for legacy compatibility
 					$refund_meta['_refund_amount']     = array( $refund_hpos_data['amount'] );
-					$refund_meta['_refunded_by']       = array( $refund_hpos_data['refunded_by'] );
-					$refund_meta['_refunded_payment']  = array( $refund_hpos_data['refunded_payment'] );
+					$refund_meta['_refunded_by']       = array( (string) $refund_hpos_data['refunded_by'] );
+					$refund_meta['_refunded_payment']  = array( $refund_hpos_data['refunded_payment'] ? '1' : '0' );
 					$refund_meta['_refund_reason']     = array( $refund_hpos_data['reason'] ?? '' );
-
+					$refund_meta['_refund_type']	   = array( $refund->get_meta( '_refund_type' ) );
 				}
 			}
 			
@@ -5193,6 +5688,14 @@ class MyWorks_WC_QBO_Sync_Admin {
 			$refund_data['refund_date'] = $refund_post->post_date;
 			$refund_data['refund_post_parent'] = $refund_post->post_parent;
 			$refund_data['refund_note'] = $refund_post->post_excerpt;
+			// Under HPOS with compatibility sync off, $refund_post is WooCommerce's placeholder post,
+			// which carries the date and parent but not the reason (post_excerpt).
+			if ( '' === $refund_data['refund_note'] && function_exists( 'wc_get_order' ) ) {
+				$wc_refund_obj = wc_get_order( $refund_id );
+				if ( $wc_refund_obj instanceof WC_Order_Refund ) {
+					$refund_data['refund_note'] = (string) $wc_refund_obj->get_reason();
+				}
+			}
 			
 			$_refund_amount = isset($refund_meta['_refund_amount'][0])?$refund_meta['_refund_amount'][0]:0;
 			if($_refund_amount<= 0){
@@ -5228,13 +5731,14 @@ class MyWorks_WC_QBO_Sync_Admin {
 					if($MSQS_QL->option_checked('mw_wc_qbo_sync_all_order_to_customer')){
 						if($wc_cus_id>0){
 							$user_info = get_userdata($wc_cus_id);
-							if(isset($user_info->roles) && is_array($user_info->roles)){
-								$wc_user_role = $user_info->roles[0];
+							if(!empty($user_info) && !empty($user_info->roles) && is_array($user_info->roles)){
+								// One or multiple roles: follow the first role in the user's roles array
+								// (no priority logic — just the first element WordPress stored).
+								$wc_user_role = reset($user_info->roles);
+							}else{
+								// No role at all (or deleted/invalid user): fall back to the Guest User mapping.
+								$wc_user_role = 'wc_guest_user';
 							}
-                            if (empty($wc_user_role) && !empty($user_info) && !empty($user_info->roles) && is_array($user_info->roles)) {
-                                // Get the first role regardless of array key format
-                                $wc_user_role = reset($user_info->roles);
-                            }
 						}else{
 							$wc_user_role = 'wc_guest_user';
 						}
@@ -5251,24 +5755,24 @@ class MyWorks_WC_QBO_Sync_Admin {
 								}
 							}
 
-							/**/							
+							/**/
 							if(!$io_cs){
 								$aotc_scjm_data = get_option('mw_wc_qbo_sync_aotc_scjm_data');
 								if(is_array($aotc_scjm_data) && !empty($aotc_scjm_data)){
 									if(isset($aotc_scjm_data[$wc_user_role]) && !empty($aotc_scjm_data[$wc_user_role])){
 										$io_cs = true;
-										$is_scjm = true;	
+										$is_scjm = true;
 									}
 								}
 							}
 
 							if($io_cs){
-								$customer_data = $this->mw_qbo_sync_customer_meta($wc_cus_id,$manual,$order_id);				
+								$customer_data = $this->mw_qbo_sync_customer_meta($wc_cus_id,$manual,$order_id);
 								$get_cd_from_om = true;
 								if(is_array($customer_data) && isset($customer_data['firstname']) && $customer_data['firstname']!=''){
 									$get_cd_from_om = false;
 								}
-								
+
 								if($get_cd_from_om){
 									$customer_data = $this->get_customer_meta_from_order_meta($order_id,$manual);
 								}
@@ -5277,7 +5781,7 @@ class MyWorks_WC_QBO_Sync_Admin {
 									$customer_data['ParentRef'] = $qbo_customerid;
 									$qbo_customerid = '';
 								}
-								
+
 								if(!$wc_cus_id){
 									$customer_data['wc_inv_id'] = (int) $order_id;
 									$qbo_customerid = (int) $MSQS_QL->check_save_get_qbo_guest_id($customer_data);
@@ -5365,16 +5869,30 @@ class MyWorks_WC_QBO_Sync_Admin {
 				$is_refund_has_fees = true;
 			}
 			
-			if(empty($refund_data['qbo_inv_items']) && !$is_refund_has_fees){
-				$MSQS_QL->save_log('Export Refund Error #'.$refund_id.' Order #'.$ord_id_num,'Order QBO mapped items not found!','Refund',0);
+			// Fail immediately if any line items couldn't be resolved — never partially sync.
+			if ( ! empty( $refund_data['failed_items'] ) ) {
+				$_r_failed_items  = $refund_data['failed_items'];
+				$_r_reason_code   = MyWorks_WC_QBO_Sync_Validate_Order_Line_Items::get_reason_code($_r_failed_items);
+				$_r_error_message = MyWorks_WC_QBO_Sync_Validate_Order_Line_Items::build_error_message($ord_id_num, $_r_failed_items);
+				$MSQS_QL->save_log('Export Refund Error #'.$refund_id.' Order #'.$ord_id_num, $_r_error_message, 'Refund', 0);
+				MyWorks_WC_QBO_Sync_Validate_Order_Line_Items::emit_error_event($ord_id_num, $_r_failed_items, $_r_reason_code);
 				return false;
 			}
-			
+
+			if(empty($refund_data['qbo_inv_items']) && !$is_refund_has_fees){
+				$_r_failed_items  = $MSQS_QL->line_item_failures;
+				$_r_reason_code   = MyWorks_WC_QBO_Sync_Validate_Order_Line_Items::get_reason_code($_r_failed_items);
+				$_r_error_message = MyWorks_WC_QBO_Sync_Validate_Order_Line_Items::build_error_message($ord_id_num, $_r_failed_items);
+				$MSQS_QL->save_log('Export Refund Error #'.$refund_id.' Order #'.$ord_id_num, $_r_error_message, 'Refund', 0);
+				MyWorks_WC_QBO_Sync_Validate_Order_Line_Items::emit_error_event($ord_id_num, $_r_failed_items, $_r_reason_code);
+				return false;
+			}
+
 			$refund_data['manual'] = $manual;
 			//$MSQS_QL->_p($refund_data);return false;
-			// $MSQS_QL->add_wc_debug_log( $refund_data, true, true, true );
+			//$MSQS_QL->add_wc_debug_log( $refund_data, true, true, true );
 			// $MSQS_QL->add_wc_debug_log( $order_id, true, true, true );
-			
+
 			if(!$MSQS_QL->if_refund_exists($refund_data)){
 				return $mw_qbo_inv_id = $MSQS_QL->AddRefund($refund_data);
 			}else{
@@ -5559,8 +6077,10 @@ class MyWorks_WC_QBO_Sync_Admin {
 	public function myworks_wc_qbo_sync_admin_order_push($order_id,$order){
 		$order_id = (int) $order_id;		
 		if($order_id>0 && is_object($order) && !empty($order)){
-			if(isset($post_after->post_status) && $post_after->post_status != 'draft'){
-				$this->myworks_wc_qbo_sync_order_realtime(array('order_id'=>$order_id,'admin_side'=>true));
+			# $post_after is not defined in this scope, so this test was always false and the
+			# push never ran. $order is the object the hook actually passes. Refs #417
+			if(method_exists($order,'get_status') && $order->get_status() != 'draft'){
+				$this->myworks_wc_qbo_sync_order_realtime(array('order_id'=>$order_id,'admin_side'=>true,'allow_spl_status'=>false));
 			}
 		}
 	}
@@ -5591,8 +6111,8 @@ class MyWorks_WC_QBO_Sync_Admin {
 							if($quickbook_product_id > 0){
 								if(!$MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){
 									if($MSQS_QL->check_if_real_time_push_enable_for_item('Inventory')){
-										update_option('mw_wc_qbo_sync_force_queue_run','true');
 										$MSQS_QL->real_time_hooks_add_queue('Inventory',$product_id,'InventoryPush','post_updated:myworks_wc_qbo_sync_pu_product_stock_update');
+										update_option('mw_wc_qbo_sync_force_queue_run','true');
 									}
 								}else{
 									$this->myworks_wc_qbo_sync_update_stock($product_id);
@@ -5620,41 +6140,52 @@ class MyWorks_WC_QBO_Sync_Admin {
 				
 				#lpa
 				if(is_object($post_before) && !empty($post_before) && $mwqb_sync_uiiqb == 1 && !$MSQS_QL->is_plg_lc_p_l(false)){
-					if(isset($_POST['variable_original_stock']) && isset($_POST['variable_stock']) && isset($_POST['variable_manage_stock'])){
-						if(is_array($_POST['variable_manage_stock']) && in_array('on', array_map('sanitize_text_field', $_POST['variable_manage_stock']))){
-							if(is_array($_POST['variable_stock']) && is_array($_POST['variable_original_stock'])){								
-								$vs_diff = array_diff(array_map('sanitize_text_field', $_POST['variable_stock']), array_map('sanitize_text_field', $_POST['variable_original_stock']));
-								if(is_array($vs_diff) && count($vs_diff)){
-									if(is_array($_POST['variable_post_id'])){
-										$vp_ids = array_map('absint', $_POST['variable_post_id']);
-										foreach($vs_diff as $k=>$v){
-											if(isset($vp_ids[$k])){
-												$variation_id = (int) $vp_ids[$k];
-												if($variation_id>0){
-													$map_data = $MSQS_QL->get_row($wpdb->prepare("SELECT `quickbook_product_id` FROM `".$wpdb->prefix."mw_wc_qbo_sync_variation_pairs` WHERE `wc_variation_id` = %d AND `quickbook_product_id` > 0 ",$variation_id));
-													$quickbook_product_id = 0;
-													if(is_array($map_data) && count($map_data)){
-														$quickbook_product_id = (int) $map_data['quickbook_product_id'];
-													}
-													
-													if($quickbook_product_id){
-														if(!$MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){
-															if($MSQS_QL->check_if_real_time_push_enable_for_item('Inventory')){
-																update_option('mw_wc_qbo_sync_force_queue_run','true');
-																$MSQS_QL->real_time_hooks_add_queue('VariationInventory',$variation_id,'VariationInventoryPush','post_updated:myworks_wc_qbo_sync_pu_variation_stock_update');
-															}
-														}else{
-															$this->myworks_wc_qbo_sync_variation_update_stock($variation_id);
-														}
-													}													
-													
-												}
-											}											
+					if(isset($_POST['variable_original_stock']) && isset($_POST['variable_stock']) && isset($_POST['variable_manage_stock']) && isset($_POST['variable_post_id'])){
+						if(is_array($_POST['variable_stock']) && is_array($_POST['variable_original_stock']) && is_array($_POST['variable_manage_stock']) && is_array($_POST['variable_post_id'])){
+							$vs_new = array_map('sanitize_text_field', wp_unslash($_POST['variable_stock']));
+							$vs_old = array_map('sanitize_text_field', wp_unslash($_POST['variable_original_stock']));
+							$v_mng = array_map('sanitize_text_field', wp_unslash($_POST['variable_manage_stock']));
+							$vp_ids = array_map('absint', wp_unslash($_POST['variable_post_id']));
+							
+							// Walk the variations BY POSITION. array_diff() was used here before, which compares
+							// by value across the whole list, so a variation whose new quantity happened to equal
+							// any other variation's old quantity read as unchanged and was never pushed (#437).
+							foreach($vs_new as $k=>$v){
+								if(!isset($vp_ids[$k]) || !isset($vs_old[$k])){continue;}
+								
+								// Manage Stock has to be on for THIS variation, not just somewhere on the product.
+								// WooCommerce only posts the key for the boxes that are ticked.
+								if(!isset($v_mng[$k]) || in_array((string) $v_mng[$k], array('','0','no'), true)){continue;}
+								
+								if(trim((string) $vs_old[$k]) === trim((string) $v)){continue;}
+								
+								$variation_id = (int) $vp_ids[$k];
+								if($variation_id>0){
+									$mw_qbo_sync_vp_tbl = esc_sql($wpdb->prefix.'mw_wc_qbo_sync_variation_pairs');
+									// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name is the plugin's own prefix + literal, escaped above; the value stays parameterised.
+									$map_data = $MSQS_QL->get_row($wpdb->prepare("SELECT `quickbook_product_id` FROM `{$mw_qbo_sync_vp_tbl}` WHERE `wc_variation_id` = %d AND `quickbook_product_id` > 0 ",$variation_id));
+									$quickbook_product_id = 0;
+									if(is_array($map_data) && count($map_data)){
+										$quickbook_product_id = (int) $map_data['quickbook_product_id'];
+									}
+									
+									if($quickbook_product_id){
+										if(!$MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){
+											if($MSQS_QL->check_if_real_time_push_enable_for_item('Inventory')){
+												$MSQS_QL->real_time_hooks_add_queue('VariationInventory',$variation_id,'VariationInventoryPush','post_updated:myworks_wc_qbo_sync_pu_variation_stock_update');
+												update_option('mw_wc_qbo_sync_force_queue_run','true');
+											}
+										}else{
+											$this->myworks_wc_qbo_sync_variation_update_stock($variation_id);
 										}
-									}									
+									}else{
+										// Without a mapping there is nothing to update, and staying quiet here is what
+										// made this look like the setting was doing nothing at all (#437).
+										$MSQS_QL->save_log('Export Variation Inventory Error #'.$variation_id,'This variation is not mapped to a QuickBooks product, so its inventory was not sent. Map it in MyWorks Sync > Map > Products.','Inventory',0);
+									}
 								}
-							}							
-						}						
+							}
+						}
 					}
 				}
 			}
@@ -5698,15 +6229,21 @@ class MyWorks_WC_QBO_Sync_Admin {
 												//$allow_spl_status = true;
 												
 												if(!$MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){
-													/**/
 													if(!$MSQS_QL->lp_chk_osl_allwd()){
-														$MSQS_QL->save_log('Export Order Error','Monthly limit of orders synced has been reached. To manage your plan and view more details, visit MyWorks Sync > Connection.','Invoice',0);
+														// Log the limit (throttled) regardless of the real-time-push setting.
+														$this->mw_qbo_sync_log_osl_limit_once();
+
+														// Queue so nothing is lost — will sync when limit resets next month.
+														if($MSQS_QL->check_if_real_time_push_enable_for_item('Invoice')){
+															$MSQS_QL->real_time_hooks_add_queue('Invoice',$order_id,'OrderPush','mw_osl_limit:myworks_wc_qbo_sync_order_update');
+															update_option('mw_wc_qbo_sync_force_queue_run','true');
+														}
 														return false;
 													}
-													
+
 													if($MSQS_QL->check_if_real_time_push_enable_for_item('Invoice')){
-														update_option('mw_wc_qbo_sync_force_queue_run','true');
 														$MSQS_QL->real_time_hooks_add_queue('Invoice',$order_id,'OrderPush','post_updated,woocommerce_order_status_pending:myworks_wc_qbo_sync_order_update');
+														update_option('mw_wc_qbo_sync_force_queue_run','true');
 													}
 												}else{
 													$ext_status_save = true;
@@ -5748,10 +6285,27 @@ class MyWorks_WC_QBO_Sync_Admin {
 		*/
 
 		if(!$MSQS_QL->lp_chk_osl_allwd()){
-			$MSQS_QL->save_log('Export Order Error','Monthly limit of orders synced has been reached. To manage your plan and view more details, visit MyWorks Sync > Connection.','Invoice',0);
+			// Log the limit (throttled) regardless of the real-time-push setting, so support
+			// still has a signature for "orders stopped syncing" on manual-workflow stores
+			// that never get a queue row here.
+			$this->mw_qbo_sync_log_osl_limit_once();
+
+			// Add to queue so nothing is lost — will sync when limit resets next month.
+			if($MSQS_QL->check_if_real_time_push_enable_for_item('Invoice')){
+				if(!is_array($order_sync_info) && (int)$order_sync_info > 0){
+					$MSQS_QL->real_time_hooks_add_queue('Invoice',(int)$order_sync_info,'OrderPush','mw_osl_limit:myworks_wc_qbo_sync_order_realtime');
+					// Arm the drain trigger, matching myworks_wc_qbo_sync_order_update(). Set inside
+					// the branch rather than once outside, so an invalid order id that queued
+					// nothing does not arm a pointless run.
+					update_option('mw_wc_qbo_sync_force_queue_run','true');
+				} elseif(is_array($order_sync_info) && isset($order_sync_info['order_id']) && (int)$order_sync_info['order_id'] > 0){
+					$MSQS_QL->real_time_hooks_add_queue('Invoice',(int)$order_sync_info['order_id'],'OrderPush','mw_osl_limit:myworks_wc_qbo_sync_order_realtime');
+					update_option('mw_wc_qbo_sync_force_queue_run','true');
+				}
+			}
 			return false;
 		}
-		
+
 		$or_queue_added = false;
 		$odp_qb = false;
 		if($MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){
@@ -5826,7 +6380,10 @@ class MyWorks_WC_QBO_Sync_Admin {
 			}else{
 				if(!isset($order_sync_info['queue_side'])){
 					$ao_rt = true;
-					$allow_spl_status = $order_sync_info['allow_spl_status'];
+					# Default rather than assume the key: not every caller supplies it, and a bare
+					# read raised an undefined-array-key warning. false is the conservative value
+					# every existing caller already passes.
+					$allow_spl_status = isset($order_sync_info['allow_spl_status']) ? $order_sync_info['allow_spl_status'] : false;
 				}else{
 					$qu_s = true;
 				}				
@@ -5972,7 +6529,16 @@ class MyWorks_WC_QBO_Sync_Admin {
 				$MSQS_QL->set_session_val('current_rt_order_id_'.$order_id,$order_id);
 			}
 			//$MSQS_QL->save_log('Hook Call','Order Sync Hook #'.$ord_id_num,'Test',2);
-			
+
+			//Zero Total Option Check - must run before customer sync to avoid creating a QBO customer for a blocked $0 order
+			if($MSQS_QL->option_checked('mw_wc_qbo_sync_null_invoice')){
+				$_order_total = $MSQS_QL->get_array_isset($invoice_data,'_order_total',0);
+				if($_order_total==0 || $_order_total<0){
+					$MSQS_QL->save_log('Export Order Error #'.$ord_id_num,'Order amount 0 not allowed in setting ','Invoice',2);
+					return false;
+				}
+			}
+
 			$wc_cus_id = (int) $invoice_data['wc_cus_id'];
 			
 			$qbo_customerid = 0;
@@ -6044,13 +6610,14 @@ class MyWorks_WC_QBO_Sync_Admin {
 					if($MSQS_QL->option_checked('mw_wc_qbo_sync_all_order_to_customer')){
 						if($wc_cus_id>0){
 							$user_info = get_userdata($wc_cus_id);
-							if(isset($user_info->roles) && is_array($user_info->roles)){
-								$wc_user_role = $user_info->roles[0];
+							if(!empty($user_info) && !empty($user_info->roles) && is_array($user_info->roles)){
+								// One or multiple roles: follow the first role in the user's roles array
+								// (no priority logic — just the first element WordPress stored).
+								$wc_user_role = reset($user_info->roles);
+							}else{
+								// No role at all (or deleted/invalid user): fall back to the Guest User mapping.
+								$wc_user_role = 'wc_guest_user';
 							}
-                            if (empty($wc_user_role) && !empty($user_info) && !empty($user_info->roles) && is_array($user_info->roles)) {
-                                // Get the first role regardless of array key format
-                                $wc_user_role = reset($user_info->roles);
-                            }
 						}else{
 							$wc_user_role = 'wc_guest_user';
 						}
@@ -6223,19 +6790,39 @@ class MyWorks_WC_QBO_Sync_Admin {
 				}
 			}
 			
-			if(empty($invoice_data['qbo_inv_items']) && !$is_order_has_fees && !$a_shipping_only_osync){
+			// Fail immediately if any line items couldn't be resolved — never partially sync.
+			if ( ! empty( $invoice_data['failed_items'] ) ) {
+				$_failed_items  = $invoice_data['failed_items'];
+				$_reason_code   = MyWorks_WC_QBO_Sync_Validate_Order_Line_Items::get_reason_code($_failed_items);
+				$_error_message = MyWorks_WC_QBO_Sync_Validate_Order_Line_Items::build_error_message($ord_id_num, $_failed_items);
 				if(!$is_os_err){
-					$MSQS_QL->save_log('Export Order Error #'.$ord_id_num,'Order QBO mapped items not found!','Invoice',0);
+					$MSQS_QL->save_log('Export Order Error #'.$ord_id_num, $_error_message, 'Invoice', 0);
 				}else{
 					if($is_os_p_sync){
-						$MSQS_QL->save_log('Export Payment Error Order #'.$ord_id_num,'Order QBO mapped items not found!','Payment',0);
-					}					
-				}				
+						$MSQS_QL->save_log('Export Payment Error Order #'.$ord_id_num, $_error_message, 'Payment', 0);
+					}
+				}
+				MyWorks_WC_QBO_Sync_Validate_Order_Line_Items::emit_error_event($ord_id_num, $_failed_items, $_reason_code);
 				return false;
 			}
-			
+
+			if(empty($invoice_data['qbo_inv_items']) && !$is_order_has_fees && !$a_shipping_only_osync){
+				$_failed_items  = $MSQS_QL->line_item_failures;
+				$_reason_code   = MyWorks_WC_QBO_Sync_Validate_Order_Line_Items::get_reason_code($_failed_items);
+				$_error_message = MyWorks_WC_QBO_Sync_Validate_Order_Line_Items::build_error_message($ord_id_num, $_failed_items);
+				if(!$is_os_err){
+					$MSQS_QL->save_log('Export Order Error #'.$ord_id_num, $_error_message, 'Invoice', 0);
+				}else{
+					if($is_os_p_sync){
+						$MSQS_QL->save_log('Export Payment Error Order #'.$ord_id_num, $_error_message, 'Payment', 0);
+					}
+				}
+				MyWorks_WC_QBO_Sync_Validate_Order_Line_Items::emit_error_event($ord_id_num, $_failed_items, $_reason_code);
+				return false;
+			}
+
 			$invoice_data['manual'] = $manual;
-			
+
 			//Split_Order
 			if($MSQS_QL->is_plugin_active('split-order-custom-po-for-myworks-qbo-sync')){
 				do_action('mw_wc_qbo_sync_split_order_custom_po_action',array(),$invoice_data);
@@ -6546,14 +7133,29 @@ class MyWorks_WC_QBO_Sync_Admin {
 		//$mwqb_sync_uiiqb = (int) get_post_meta($product_id, 'mwqb_sync_uiiqb', true);
 		//if(!$mwqb_sync_uiiqb){return false;}
 		
-		if($product_id>0 && $MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){			
+		// Stop real-time inventory sync when the monthly order sync limit is reached; queue
+		// instead. This is checked BEFORE the queue-mode branch below because that branch sets
+		// mw_wc_qbo_sync_force_realtime_sync_q, which makes the next init clear the scheduled
+		// queue cron (:1971-1973) — pointless while we are only holding items, and it can delay
+		// draining after the monthly reset. On the limit path we therefore set only
+		// force_queue_run. Queueing ahead of the is_connected() check below matches what the
+		// queue-mode branch already does, and lp_chk_osl_allwd() needs no connection.
+		if($product_id > 0 && !$MSQS_QL->lp_chk_osl_allwd()){
+			if($MSQS_QL->check_if_real_time_push_enable_for_item('Inventory')){
+				$MSQS_QL->real_time_hooks_add_queue('Inventory',$product_id,'InventoryPush','mw_osl_limit:myworks_wc_qbo_sync_update_stock');
+				update_option('mw_wc_qbo_sync_force_queue_run','true');
+			}
+			return false;
+		}
+
+		if($product_id>0 && $MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){
 			if($MSQS_QL->check_if_real_time_push_enable_for_item('Inventory')){
 				update_option('mw_wc_qbo_sync_force_realtime_sync_q','true');
-				update_option('mw_wc_qbo_sync_force_queue_run','true');
 				$MSQS_QL->real_time_hooks_add_queue('Inventory',$product_id,'InventoryPush','woocommerce_product_set_stock:myworks_wc_qbo_sync_update_stock');
-			}			
+				update_option('mw_wc_qbo_sync_force_queue_run','true');
+			}
 		}
-		
+
 		if(!$MSQS_QL->is_connected()){return;}
 		
 		//$MSQS_QL->_p($instance);
@@ -6595,13 +7197,24 @@ class MyWorks_WC_QBO_Sync_Admin {
 			$variation_id = (int) $instance;
 		}
 		
-		if($MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){			
+		if($MSQS_QL->option_checked('mw_wc_qbo_sync_pause_up_qbo_conection')){
 			if($variation_id>0 && $MSQS_QL->check_if_real_time_push_enable_for_item('Inventory')){
 				$MSQS_QL->real_time_hooks_add_queue('VariationInventory',$variation_id,'VariationInventoryPush','woocommerce_variation_set_stock:myworks_wc_qbo_sync_variation_update_stock');
 			}
 		}
-		
+
 		if(!$MSQS_QL->is_connected()){return;}
+
+		// Stop real-time variation inventory sync when monthly order sync limit is reached; queue instead.
+		if($variation_id > 0 && !$MSQS_QL->lp_chk_osl_allwd()){
+			if($MSQS_QL->check_if_real_time_push_enable_for_item('Inventory')){
+				$MSQS_QL->real_time_hooks_add_queue('VariationInventory',$variation_id,'VariationInventoryPush','mw_osl_limit:myworks_wc_qbo_sync_variation_update_stock');
+				// Arm the drain trigger — see mw_qbo_wc_variation_save(). Note the sibling
+				// myworks_wc_qbo_sync_update_stock() already did this on its own cap path.
+				update_option('mw_wc_qbo_sync_force_queue_run','true');
+			}
+			return false;
+		}
 		
 		if(!is_admin()){
 			//return false;
@@ -6689,10 +7302,6 @@ class MyWorks_WC_QBO_Sync_Admin {
 	}
 	
 	public function myworks_customer_group_qb_tax_exempt_f_update($userId) {
-		if (!current_user_can('edit_user', $userId)) {
-			return;
-		}
-		
 		update_user_meta($userId, 'myworks_qb_tax_exempt_yn', (isset($_POST['myworks_qb_tax_exempt_yn']))?trim(sanitize_text_field($_POST['myworks_qb_tax_exempt_yn'])):'');
 		update_user_meta($userId, 'myworks_qb_tax_exempt_reason', (isset($_POST['myworks_qb_tax_exempt_reason']))?(int) sanitize_text_field($_POST['myworks_qb_tax_exempt_reason']):'');
 	}
@@ -6719,6 +7328,57 @@ class MyWorks_WC_QBO_Sync_Admin {
 		}
 		echo wp_kses_post($output);
 	}
-	
+
+	/**
+	 * Check for plugin update and refresh license metadata if needed
+	 *
+	 * This runs on admin_init and compares the current plugin version
+	 * with the stored version. If the plugin was updated, it forces
+	 * a connection refresh to populate new license metadata fields.
+	 *
+	 * @since 3.0.4
+	 */
+	private function check_plugin_update_and_refresh_license() {
+		global $MSQS_QL;
+
+		// Get current plugin version
+		$current_version = $this->version;
+
+		// Get stored version
+		$stored_version = get_option('mw_wc_qbo_sync_plugin_version', '0.0.0');
+
+		// If version changed, force license refresh
+		if (version_compare($current_version, $stored_version, '>')) {
+			// Check if plugin has license configured
+			$license = get_option('mw_wc_qbo_sync_license', '');
+			$localkey = get_option('mw_wc_qbo_sync_localkey', '');
+
+			if (!empty($license)) {
+				// Force license validation to populate new license metadata fields
+				// This calls /api/license endpoint which returns all license metadata
+				global $MWQS_OF;
+				if (isset($MWQS_OF) && is_object($MWQS_OF) && method_exists($MWQS_OF, 'is_valid_license')) {
+					$MWQS_OF->is_valid_license($license, $localkey, true);
+				}
+
+				// Update stored version
+				update_option('mw_wc_qbo_sync_plugin_version', $current_version);
+
+				// Log the update
+				if (isset($MSQS_QL) && is_object($MSQS_QL) && method_exists($MSQS_QL, 'save_log')) {
+					$MSQS_QL->save_log(
+						'Plugin Updated - License Metadata Refreshed',
+						'Plugin updated from ' . $stored_version . ' to ' . $current_version . '. License metadata fields automatically refreshed.',
+						'System',
+						1
+					);
+				}
+			} else {
+				// No license configured yet, just update version
+				update_option('mw_wc_qbo_sync_plugin_version', $current_version);
+			}
+		}
+	}
+
 }
 /*Class End*/

@@ -1,5 +1,8 @@
 <?php
-error_reporting(0);
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit; // Exit if accessed directly.
+}
 global $pages, $redirect;
 
 $pages = array(

@@ -40,20 +40,25 @@ $show_sync_status = $MSQS_QL->if_show_sync_status($items_per_page,200,'order');
 $sstchc = (!$show_sync_status)?'class="sstchc"':'';
 
 $push_map_data_arr = array();
+
+/**/
+$is_qb_next_ord_num = false;
+if($MSQS_QL->option_checked('mw_wc_qbo_sync_use_qb_next_ord_num_iowon') && !$MSQS_QL->get_qbo_company_setting('is_custom_txn_num_allowed')){
+	$is_qb_next_ord_num = true;
+}
+$order_prefix = !$is_qb_next_ord_num ? trim($MSQS_QL->get_option('mw_wc_qbo_sync_order_doc_num_prefix')) : '';
+
 if($show_sync_status && is_array($wc_order_list) && count($wc_order_list)){
 	$order_item_ids_arr = array();
-	
-	/**/
-	$is_qb_next_ord_num = false;
-	if($MSQS_QL->option_checked('mw_wc_qbo_sync_use_qb_next_ord_num_iowon') && !$MSQS_QL->get_qbo_company_setting('is_custom_txn_num_allowed')){
-		$is_qb_next_ord_num = true;
-	}
-	
-	foreach($wc_order_list as $order_details){		
+
+	foreach($wc_order_list as $order_details){
 		/**/
 		if(!$is_qb_next_ord_num){
 			$wc_inv_no = $MSQS_QL->get_woo_ord_number_from_order($order_details['ID'],$order_details);
 			$ord_id_num = ($wc_inv_no!='')?$wc_inv_no:$order_details['ID'];
+			if(!empty($order_prefix)){
+				$ord_id_num = $order_prefix . $ord_id_num;
+			}
 		}else{
 			//$ord_id_num = get_post_meta($order_details['ID'],'_mw_qbo_sync_ord_doc_no',true);
 			$ord_id_num = $order_details['_mw_qbo_sync_ord_doc_no'];
@@ -199,8 +204,10 @@ if($show_sync_status && is_array($wc_order_list) && count($wc_order_list)){
 														
 														if($is_qb_next_ord_num && !empty($order_details['_mw_qbo_sync_ord_doc_no'])){
 															$r_key = $order_details['_mw_qbo_sync_ord_doc_no'];
-														}														
-														
+														} elseif(!empty($order_prefix)){
+															$r_key = $order_prefix . $r_key;
+														}
+
 														$r_key = md5($r_key);
 													?>
 													<td class="ph_inv_ss<?php if(!$show_sync_status){echo ' sstchc';}?>" id="ph_inv_ss_<?php echo esc_attr($r_key);?>"><?php echo !empty($sync_status_html) ? $sync_status_html : ''; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?></td>

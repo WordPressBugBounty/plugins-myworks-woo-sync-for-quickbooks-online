@@ -10414,6 +10414,22 @@ span.switch-button-label.on {
     background-image: url(../image/cf-icon-h.png);
 }
 
+/* Rules tab: no dedicated icon image — use a Unicode glyph in the shared 20x20 :before box. */
+.hide-on-med-and-down .rules-icon a:before {
+    content: "\2261"; /* ≡ */
+    background: none !important;
+    color: #999;
+    font-size: 22px;
+    line-height: 20px;
+    text-align: center;
+    font-weight: bold;
+    top: -10% !important;
+}
+.hide-on-med-and-down .rules-icon a:hover:before,
+.hide-on-med-and-down .rules-icon.active a:before {
+    color: #03a9f3;
+}
+
 /*--------------------------------- 31-5-2017 ----------------------------------*/
 .table-m .tablesorter thead .tablesorter-headerRow th.tablesorter-header.tablesorter-headerDesc, .table-m .tablesorter thead .tablesorter-headerRow th.tablesorter-header.tablesorter-headerAsc {
     background-color: #03a9f3;
@@ -10963,6 +10979,10 @@ input#mw_wc_qbo_sync_license_desk {
     text-align: center;
     font-weight: bold;
 }
+.myworks-syncquickbooks-online_page_myworks-wc-qbo-sync-log .mq_lp_ldate {
+    display: block;
+    text-align: center;
+}
 .myworks-syncquickbooks-online_page_myworks-wc-qbo-sync-log table tr td:nth-child(4n){
   text-align: center;
 }
@@ -11025,6 +11045,10 @@ input#mw_wc_qbo_sync_license_desk {
 }
 .myworks-syncquickbooks-online_page_myworks-wc-qbo-sync-log .mq_lp_tbd.cl_err {
     background-color: #990f04;
+    color:#fff;
+}
+.myworks-syncquickbooks-online_page_myworks-wc-qbo-sync-log .mq_lp_tbd.cl_warn {
+    background-color: #e67e22;
     color:#fff;
 }
 
@@ -11759,12 +11783,15 @@ nav.mw-qbo-sync-grey .nav-wrapper .hide-on-med-and-down li{display: inline-block
 #mw_qbo_sybc_settings_tables .myworks-wc-qbo-sync-table-responsive{overflow: inherit;}
 body .tooltip .tooltiptext{z-index: 2;}
 /*21-05-19*/
-.map-product-responsive .card .card-content .myworks-wc-qbo-sync-table-responsive .mw-qbo-sync-settings-table select{width: 100px !important; padding-right: 25px; float: left !important;}
-.map-product-responsive .card .card-content .myworks-wc-qbo-sync-table-responsive .mw-qbo-sync-settings-table .select2-container{width: 100px !important; padding-right: 25px; float: left !important;} 
-.map-product-responsive .card .card-content .myworks-wc-qbo-sync-table-responsive .mw-qbo-sync-map-table select{width: 100px !important; padding-right: 25px !important; float: left !important;}
-.map-product-responsive .card .card-content .myworks-wc-qbo-sync-table-responsive .mw-qbo-sync-map-table .select2-container{width: 100px !important; padding-right: 25px; float: left !important;} 
-.map-product-responsive .card .card-content .myworks-wc-qbo-sync-table-responsive .mw-qbo-sync-map-table .mcf_txt{width: 100px;}
-.map-product-responsive .myworks-wc-qbo-sync-table-responsive{overflow: inherit;}
+.map-product-responsive .card .card-content .myworks-wc-qbo-sync-table-responsive .mw-qbo-sync-settings-table select{width: 100% !important; max-width: 100%; float: none !important; display: block;}
+.map-product-responsive .card .card-content .myworks-wc-qbo-sync-table-responsive .mw-qbo-sync-settings-table .select2-container{width: 100% !important; max-width: 100%; float: none !important; display: block;}
+.map-product-responsive .card .card-content .myworks-wc-qbo-sync-table-responsive .mw-qbo-sync-map-table select{width: 100% !important; max-width: 100%; float: none !important; display: block;}
+.map-product-responsive .card .card-content .myworks-wc-qbo-sync-table-responsive .mw-qbo-sync-map-table .select2-container{width: 100% !important; max-width: 100%; float: none !important; display: block;}
+.map-product-responsive .card .card-content .myworks-wc-qbo-sync-table-responsive .mw-qbo-sync-map-table .mcf_txt{width: 100%;}
+.map-product-responsive .myworks-wc-qbo-sync-table-responsive{overflow-x: auto; overflow-y: visible;}
+.map-product-responsive .myworks-wc-qbo-sync-table-responsive table{min-width: 700px; table-layout: fixed;}
+.map-product-responsive .myworks-wc-qbo-sync-table-responsive table th,
+.map-product-responsive .myworks-wc-qbo-sync-table-responsive table td{overflow: hidden; white-space: nowrap;}
 .map-product-responsive .card .card-content .col{width: 100%; padding: 0px; text-align: center;}
 .map-product-responsive .card .card-content .col h5{margin-bottom: 20px;}
 .map-product-responsive .mw_wc_filter{padding: 0px;}
@@ -11785,6 +11812,14 @@ body .tooltip .tooltiptext{z-index: 2;}
 font-size: 11px !important; margin: 0 0 5px;}
 #mw_qbo_sybc_settings_tab_wh_body{clear: both;}
 .map-product-responsive .mw_wc_filter #product_map_search{margin-bottom: 0px !important;}
+.map-variation-responsive .myworks-wc-qbo-sync-table-responsive{overflow-x: auto; overflow-y: visible;}
+.map-variation-responsive .myworks-wc-qbo-sync-table-responsive table{min-width: 750px; table-layout: fixed;}
+.map-variation-responsive .myworks-wc-qbo-sync-table-responsive table th,
+.map-variation-responsive .myworks-wc-qbo-sync-table-responsive table td{overflow: hidden; white-space: nowrap;}
+.map-variation-responsive .card .card-content .myworks-wc-qbo-sync-table-responsive .mw-qbo-sync-settings-table select{width: 100% !important; max-width: 100%; float: none !important; display: block;}
+.map-variation-responsive .card .card-content .myworks-wc-qbo-sync-table-responsive .mw-qbo-sync-settings-table .select2-container{width: 100% !important; max-width: 100%; float: none !important; display: block;}
+.wp-admin .map-variation-responsive.container{width: 100%;}
+.map-variation-responsive .card tr td{padding: 10px 15px !important;}
 .pull-block-responsive .filter-right-sec{margin-top: 20px;}
 .pull-block-responsive .mw_wc_filter input{margin-bottom: 0 !important; padding: 0 10px !important;}
 .pull-block-responsive .card-content .save-btn.mw-qbo-sync-green{margin-left: 20px !important}
@@ -12003,6 +12038,12 @@ margin-bottom: 10px;}
 .myworks-setting .mw-qbo-sync-settings-table input#mw_wc_qbo_sync_qbo_inventory_start_date{width: 155px;}
 }
 
+/* Rescan Data Dropdown */
+a.mwqs-rescan-item,
+a.mwqs-db-rescan-item {
+    font-size: 14px !important;
+}
+
 /* New css */
 #toplevel_page_myworks-wc-qbo-sync.wp-has-current-submenu .dashicons-before {
   background-image: url('https://qbonline.myworks.dev/wp-content/plugins/myworks-woo-sync-for-quickbooks-online/admin/image/menu-icon-sync.svg');
@@ -12019,4 +12060,164 @@ margin-bottom: 10px;}
   padding: 15px 0 0 3px;
   display: none;
 }
+
+/* Issue #362: Sync Log action icons (View WooCommerce / View QuickBooks / Retry / Ask for help) */
+/* Wrap the action cell so a maximum of 2 icons sit per row; extras drop to a new row below,
+   and the Date column stays aligned regardless of how many icons a row has. */
+.myworks-syncquickbooks-online_page_myworks-wc-qbo-sync-log #mwqs-log-list > tr > td {
+  vertical-align: top;
+}
+.myworks-syncquickbooks-online_page_myworks-wc-qbo-sync-log .mqls-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  max-width: 92px; /* fits exactly 2 icons; a 3rd wraps to the next row */
+  margin: 0 auto;
+}
+.myworks-syncquickbooks-online_page_myworks-wc-qbo-sync-log .mqls-actions a.lg_qb_view {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  margin: 0; /* spacing handled by the flex gap above */
+}
+.myworks-syncquickbooks-online_page_myworks-wc-qbo-sync-log .mqls-actions a.lg_qb_view .dashicons {
+  font-size: 16px;
+  width: 16px;
+  height: 16px;
+  line-height: 16px;
+}
+/* Brand logos (WooCommerce / QuickBooks): show the actual logo, no circle border. */
+.myworks-syncquickbooks-online_page_myworks-wc-qbo-sync-log .mqls-actions a.lg_qb_view.mqls-logo {
+  border: none !important;
+  background: transparent !important;
+  padding: 0;
+  width: 25px !important;
+  height: 25px;
+}
+.myworks-syncquickbooks-online_page_myworks-wc-qbo-sync-log .mqls-actions a.lg_qb_view.mqls-logo img {
+  width: 25px;
+  height: 25px;
+  display: block;
+}
+.myworks-syncquickbooks-online_page_myworks-wc-qbo-sync-log .mqls-retry {
+  color: #2271b1 !important;
+  border-color: #2271b1 !important;
+}
+.myworks-syncquickbooks-online_page_myworks-wc-qbo-sync-log .mqls-help {
+  color: #286efa !important;
+  border-color: #286efa !important;
+}
+
+/* Issue #361: Keep the plugin nav menus (Map / Push / Pull / Settings tabs) usable on mobile.
+   Three legacy rules combined to hide them on phones/tablets:
+     1. Materialize `.hide-on-med-and-down` -> display:none at <=992px
+     2. `.mw-qbo-sync-grey .nav-wrapper { height:84px !important }` (fixed height)
+     3. `.mw-qbo-sync-grey { overflow:hidden }`
+   So even when the menu was shown it wrapped past 84px and got clipped. We override all three,
+   strictly scoped to the plugin's own `.mw-qbo-sync-grey` nav so the rest of wp-admin is untouched.
+   Capped at 979px so we don't collide with the existing 980-1259px tablet layout (which fixes the
+   nav-wrapper to 130px); overlapping it caused the menu to spill out over the page title. */
+@media only screen and (max-width: 979px) {
+  /* let the nav grow and stop clipping the wrapped menu */
+  .wp-admin .mw-qbo-sync-grey,
+  .mw_wc_qbo_sync_container .mw-qbo-sync-grey {
+    height: auto !important;
+    overflow: visible !important;
+  }
+  /* `.wp-admin` prefix raises specificity to (0,0,3,0) so this beats the
+     `.mw-qbo-sync-grey .nav-wrapper { height:84px !important }` rule in woocommerce-custom.css,
+     which loads after this file and would otherwise win on equal specificity + load order. */
+  .wp-admin .mw-qbo-sync-grey .nav-wrapper,
+  .mw_wc_qbo_sync_container .mw-qbo-sync-grey .nav-wrapper {
+    height: auto !important;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  nav.mw-qbo-sync-grey .brand-logo,
+  nav.mw-qbo-sync-grey .brand-logo.left {
+    position: relative;
+    top: auto;
+    left: auto;
+    transform: none;
+    float: none;
+    display: inline-flex;
+    align-items: center;
+  }
+  /* override both the base hide and the legacy `display:block !important` (<=800px) */
+  .wp-admin nav.mw-qbo-sync-grey .nav-wrapper ul.hide-on-med-and-down,
+  .wp-admin nav .nav-wrapper ul.hide-on-med-and-down.right {
+    display: flex !important;
+    flex-wrap: wrap;
+    float: none;
+    width: 100%;
+    height: auto;
+    margin: 6px 0 0;
+    justify-content: center;
+  }
+  nav.mw-qbo-sync-grey ul.hide-on-med-and-down li {
+    float: none;
+  }
+  /* The menu icons are drawn as an absolutely-positioned `a:before` (left:-22px), which is built
+     for the horizontal desktop menu. On the stacked mobile menu that fixed offset left the icon
+     detached and misaligned from its (now centered) label. Render the icon inline beside the text. */
+  nav.mw-qbo-sync-grey ul.hide-on-med-and-down li a {
+    height: auto;
+    line-height: 1.4;
+    padding: 8px 12px;
+    text-align: center;
+    position: relative;
+  }
+  /* Use inline-flow (inline-block icon + inline text), not flex, so the icon sits beside the label
+     even though `.wp-admin nav ul a` is display:block. `display:block` on the :before was stacking
+     the icon above the first letter. Specificity (0,0,2,5) beats the duplicate left:-22px rules in
+     both this file and woocommerce-custom.css (which loads later). */
+  nav.mw-qbo-sync-grey ul.hide-on-med-and-down li a:before {
+    position: static;
+    left: auto;
+    top: auto;
+    display: inline-block;
+    vertical-align: middle;
+    margin: 0 6px 0 0;
+  }
+}
+
+/* Issue #361: give the Map > Rules description text left/right breathing room
+   (it sat too close to the card edges). Scoped to that one paragraph. */
+.map-rules-outer .mw-rules-desc {
+  padding-left: 15px;
+  padding-right: 15px;
+}
+
+/* Issue #361: stop the "Rescan QuickBooks Data" / Automap dropdown from overlapping the nav tabs
+   on the Map page. It floats right at 768-979px (line ~11780) but the unfloat overrides only cover
+   <=800px and <=767px, leaving an 801-979px gap where the floated button rode up over the tabs.
+   Unfloat it across the whole <=979px range so it stacks cleanly below the menu. Map page only. */
+@media only screen and (max-width: 979px) {
+  .myworks-syncquickbooks-online_page_myworks-wc-qbo-map .guide-wrap .guide-outer,
+  .myworks-syncquickbooks-online_page_myworks-wc-qbo-map .guide-wrap .guide-dropdown-outer {
+    float: none !important;
+    clear: both;
+    display: block;
+  }
+  .myworks-syncquickbooks-online_page_myworks-wc-qbo-map .guide-wrap .guide-dropdown-outer {
+    margin-bottom: 15px;
+  }
+}
 /* New css */
+/* ===== Plan-gated settings (#442) =====
+   Gated controls are rendered disabled rather than hidden, so they need a visible
+   disabled state. The segmented order-sync-as toggle styles its labels, not its radios,
+   so the cue has to hang off :disabled + label. toggle-switch.css is echoed after this
+   stylesheet is enqueued, hence !important on the label colour it sets. */
+.switch-toggle input:disabled + label {
+  color: #9e9e9e !important;
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+.switch-toggle input:disabled + label:hover {
+  background: none;
+}

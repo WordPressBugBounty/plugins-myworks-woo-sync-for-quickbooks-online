@@ -173,6 +173,10 @@ class MyWorks_WC_QBO_Sync_Oth_Funcs {
 		$dirpath = dirname(__FILE__);
 		$verifyfilepath = 'modules/servers/licensing/verify.php';
 		$localkeyvalid = false;
+		# True only once a remote licensing response has actually been parsed. The local
+		# key blob deliberately omits pulse_site_token, so a cached check must not read
+		# its absence as "revoked". Refs #419
+		$is_remote_response = false;
 		
 		$localkeyresults = array();
 		if($this->use_new_dash_license_url()){
@@ -261,9 +265,22 @@ class MyWorks_WC_QBO_Sync_Oth_Funcs {
 				curl_setopt($ch, CURLOPT_POSTREDIR, 3);
 				curl_setopt($ch, CURLOPT_TIMEOUT, 30);
 				curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
+				// Windows PHP ships with no CA trust store (curl.cainfo unset in php.ini),
+				// so HTTPS curl_exec() fails TLS verification before any HTTP response exists
+				// and the check surfaces as "Remote Check Failed" / "Invalid License key".
+				// Point cURL at the CA bundle WordPress ships; other platforms are untouched.
+				if (PHP_OS_FAMILY === 'Windows') {
+					$wp_ca_bundle = ABSPATH . WPINC . '/certificates/ca-bundle.crt';
+					if (is_readable($wp_ca_bundle)) {
+						curl_setopt($ch, CURLOPT_CAINFO, $wp_ca_bundle);
+					}
+				}
 				$data = curl_exec($ch);
 				$responseCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-				curl_close($ch);
+				// A no-op since PHP 8.0 and deprecated in 8.5; still frees the handle on 7.x.
+				if ( PHP_VERSION_ID < 80000 ) {
+					curl_close( $ch ); // phpcs:ignore Generic.PHP.DeprecatedFunctions.Deprecated,WordPress.WP.AlternativeFunctions.curl_curl_close -- only reached on PHP 7.x.
+				}
 			} else {
 				$responseCodePattern = '/^HTTP\/\d+\.\d+\s+(\d+)/';
 				$fp = @fsockopen($whmcsurl, 80, $errno, $errstr, 5);
@@ -304,6 +321,11 @@ class MyWorks_WC_QBO_Sync_Oth_Funcs {
 					return $results;
 				}
 			} else {
+				# Only now is this genuinely a remote response. Setting the flag before the
+				# request meant a non-200 that fell back to $localkeyresults still counted as
+				# remote, and the local key carries no pulse_site_token - so the very failure
+				# this guard exists to survive still wiped the stored token. Refs #419
+				$is_remote_response = true;
 				preg_match_all('/<(.*?)>([^<]+)<\/\\1>/i', $data, $matches);
 				$results = array();
 				foreach ($matches[1] AS $k=>$v) {
@@ -323,7 +345,11 @@ class MyWorks_WC_QBO_Sync_Oth_Funcs {
 			}
 			if ($results['status'] == "Active") {
 				$results['checkdate'] = $checkdate;
-				$data_encoded = serialize($results);
+				// Keep the per-site Pulse token out of the reversible local-key blob;
+				// it lives only in the encrypted mw_wc_qbo_sync_pulse_site_token option. Refs #122.
+				$localkey_results = $results;
+				unset($localkey_results['pulse_site_token']);
+				$data_encoded = serialize($localkey_results);
 				$data_encoded = base64_encode($data_encoded);
 				$data_encoded = md5($checkdate . $licensing_secret_key) . $data_encoded;
 				$data_encoded = strrev($data_encoded);
@@ -333,6 +359,8 @@ class MyWorks_WC_QBO_Sync_Oth_Funcs {
 			}else{
 				if(!$dc){
 					delete_option('mw_wc_qbo_sync_localkey');
+					// License confirmed non-active - stop Pulse (fail closed). Refs #122.
+					update_option('mw_wc_qbo_sync_pulse_site_token', '');
 				}				
 			}			
 			$results['remotecheck'] = true;
@@ -385,12 +413,93 @@ class MyWorks_WC_QBO_Sync_Oth_Funcs {
 			$stripe_sub_id = (isset($results["stripe_sub_id"]))?trim($results["stripe_sub_id"]):'';
 			update_option('mw_wc_qbo_sync_stripe_sub_id',$stripe_sub_id);
 
+			// Store license metadata fields for Pulse integration and analytics
+			if(!empty($results['userid'])) {
+				update_option('mw_wc_qbo_sync_user_id', $results['userid']);
+			}
+
+			if(!empty($results['regdate'])) {
+				update_option('mw_wc_qbo_sync_registration_date', strtotime($results['regdate']));
+			}
+
+			if(!empty($results['validdomain'])) {
+				update_option('mw_wc_qbo_sync_domain', stripslashes($results['validdomain']));
+			}
+
+			if(!empty($results['email'])) {
+				update_option('mw_wc_qbo_sync_user_email', $results['email']);
+			}
+
+			if(!empty($results['companyname'])) {
+				update_option('mw_wc_qbo_sync_company_name', $results['companyname']);
+			}
+
+			if(!empty($results['registeredname'])) {
+				update_option('mw_wc_qbo_sync_user_name', $results['registeredname']);
+			}
+
+			if(!empty($results['productname'])) {
+				update_option('mw_wc_qbo_sync_productname', $results['productname']);
+			}
+
+			if(!empty($billingcycle)) {
+				update_option('mw_wc_qbo_sync_billing_cycle', $billingcycle);
+			}
+
+			// Extract and store plan from productname
+			if(!empty($results['productname']) && strpos($results['productname'], ' | ') !== false) {
+				$pn_arr = explode(' | ', $results['productname']);
+				if(is_array($pn_arr) && count($pn_arr) == 2) {
+					$l_pln = $pn_arr[1];
+					update_option('mw_wc_qbo_sync_current_plan', $l_pln);
+					update_option('mw_wc_qbo_sync_plan', $l_pln);
+				}
+			}
+
+			// Store third-party integration credentials if provided
+			if(!empty($results['plugin_licensing_secret_key'])) {
+				update_option('mw_wc_qbo_sync_plugin_licensing_secret_key', $results['plugin_licensing_secret_key']);
+			}
+
+			if(!empty($results['intercom_app_id'])) {
+				update_option('mw_wc_qbo_sync_intercom_app_id', $results['intercom_app_id']);
+			}
+
+			if(!empty($results['intercom_secret'])) {
+				// Encrypt the secret before storing
+				$encrypted_secret = $this->encrypt_secret( $results['intercom_secret'] );
+				update_option('mw_wc_qbo_sync_intercom_secret', $encrypted_secret);
+			}
+
+			if(!empty($results['mixpanel_token'])) {
+				// Encrypt the token before storing
+				$encrypted_token = $this->encrypt_secret( $results['mixpanel_token'] );
+				update_option('mw_wc_qbo_sync_mixpanel_token', $encrypted_token);
+			}
+
+			// Refresh the per-site Pulse token on every active response; clear it when the
+			// response omits it so Pulse fails closed (no stale token). Refs #122.
+			# Only a remote response carries pulse_site_token. The local key strips it by
+			# design, so running this on a cached check wiped the stored token and disabled
+			# Pulse until the next remote check - then disabled it again on the next cached
+			# call. Refs #419
+			if ( $is_remote_response ) {
+				$pulse_site_token = ( isset($results['pulse_site_token']) && is_string($results['pulse_site_token']) ) ? trim($results['pulse_site_token']) : '';
+				if ( $pulse_site_token !== '' ) {
+					update_option('mw_wc_qbo_sync_pulse_site_token', $this->encrypt_secret( $pulse_site_token ));
+				} else {
+					update_option('mw_wc_qbo_sync_pulse_site_token', '');
+				}
+			}
+
 			if(strpos($productname,'Free Trial')!==false){
 					$trialdaysleft = (int) 14-((strtotime(date("Y-m-d")) - strtotime($results["regdate"]))/86400);						
 				if($trialdaysleft<0){
 					//					
 					delete_option('mw_wc_qbo_sync_localkey');
 					delete_option('mw_wc_qbo_sync_access_token');
+					// Trial expired - stop Pulse (fail closed). Refs #122.
+					update_option('mw_wc_qbo_sync_pulse_site_token', '');
 					$results['trial_expired'] = true;
 					$trialdaysleft = 0;
 				}
@@ -567,10 +676,6 @@ class MyWorks_WC_QBO_Sync_Oth_Funcs {
 	}
 
 public function get_select2_js($item='select', $d_item='', $pvep='no') {
-	if (get_option('mw_wc_qbo_sync_select2_status') != 'true') {
-		return '';
-	}
-
 	$is_ajax_dd = (get_option('mw_wc_qbo_sync_select2_ajax') == 'true') ? 1 : 0;
 
 	$json_data_url = '';
@@ -593,17 +698,14 @@ public function get_select2_js($item='select', $d_item='', $pvep='no') {
 	var d_item = "' . esc_url_raw(sanitize_text_field($d_item)) . '";
 	var pvep = "' . esc_url_raw(sanitize_text_field($pvep)) . '";
 	jQuery(function($){
+		var is_ajax_dd = ' . $is_ajax_dd . ';
 		jQuery("' . esc_attr(sanitize_text_field($item)) . '").each(function(){
+			var s2_width = jQuery(this).closest("td").length ? "100%" : "resolve";
 			if (jQuery(this).prop("multiple")) {
-				jQuery(this).select2();
-				jQuery(this).removeClass("mwqs_s2");
-			}
-		});
-
-		jQuery("' . esc_attr(sanitize_text_field($item)) . '").hover(function(){
-			var is_ajax_dd = ' . $is_ajax_dd . ';
-			if (jQuery(this).hasClass("mwqs_dynamic_select") && is_ajax_dd == 1) {
+				jQuery(this).select2({width: s2_width});
+			} else if (jQuery(this).hasClass("mwqs_dynamic_select") && is_ajax_dd == 1) {
 				jQuery(this).select2({
+					width: s2_width,
 					ajax: {
 						url: "' . esc_url_raw($json_data_url) . '",
 						dataType: "json",
@@ -625,14 +727,14 @@ public function get_select2_js($item='select', $d_item='', $pvep='no') {
 			} else {
 				if (d_item == "qbo_product" && pvep != "yes") {
 					jQuery(this).select2({
+						width: s2_width,
 						templateResult: mw_qb_s_s2_format,
 						templateSelection: mw_qb_s_s2_format
 					});
 				} else {
-					jQuery(this).select2();
+					jQuery(this).select2({width: s2_width});
 				}
 			}
-
 			jQuery(this).removeClass("mwqs_s2");
 		});
 
@@ -717,7 +819,7 @@ public function get_select2_js($item='select', $d_item='', $pvep='no') {
 	 * Verify nonce for form processing
 	 */
 	public function verify_nonce($action = 'mw_wc_qbo_sync_settings', $nonce_field = '_wpnonce'){
-		if (!isset($_POST[$nonce_field]) || !wp_verify_nonce(wp_unslash(sanitize_text_field($_POST[$nonce_field])), $action)) {
+		if (!isset($_POST[$nonce_field]) || !wp_verify_nonce(sanitize_text_field( wp_unslash( $_POST[$nonce_field] ) ), $action)) {
 			wp_die(esc_html__('Security check failed. Please try again.', 'mw_wc_qbo_sync'));
 		}
 	}
@@ -769,6 +871,10 @@ public function get_select2_js($item='select', $d_item='', $pvep='no') {
 		'mw_wc_qbo_sync_onli_qbo_product' => isset($_POST['mw_wc_qbo_sync_onli_qbo_product'])?(int) $_POST['mw_wc_qbo_sync_onli_qbo_product']:0,
 		
 		'mw_wc_qbo_sync_use_qb_next_ord_num_iowon' => isset($_POST['mw_wc_qbo_sync_use_qb_next_ord_num_iowon'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_use_qb_next_ord_num_iowon'])):'false',
+
+		'mw_wc_qbo_sync_use_wc_custom_order_number' => isset($_POST['mw_wc_qbo_sync_use_wc_custom_order_number'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_use_wc_custom_order_number'])):'',
+
+		'mw_wc_qbo_sync_order_doc_num_prefix' => isset($_POST['mw_wc_qbo_sync_order_doc_num_prefix'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_order_doc_num_prefix'])):'',
 		
 		'mw_wc_qbo_sync_invoice_memo_statement' => isset($_POST['mw_wc_qbo_sync_invoice_memo_statement'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_invoice_memo_statement'])):'false',
 		
@@ -813,6 +919,8 @@ public function get_select2_js($item='select', $d_item='', $pvep='no') {
 		
 		'mw_wc_qbo_sync_product_push_qpn_field' => isset($_POST['mw_wc_qbo_sync_product_push_qpn_field'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_product_push_qpn_field'])):'',
 		
+		'mw_wc_qbo_sync_product_push_qsku_field' => isset($_POST['mw_wc_qbo_sync_product_push_qsku_field'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_product_push_qsku_field'])):'_sku',
+		
 		'mw_wc_qbo_sync_auto_pull_client' => isset($_POST['mw_wc_qbo_sync_auto_pull_client'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_auto_pull_client'])):'',
 		
 		'mw_wc_qbo_sync_auto_pull_invoice' => isset($_POST['mw_wc_qbo_sync_auto_pull_invoice'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_auto_pull_invoice'])):'',
@@ -833,7 +941,12 @@ public function get_select2_js($item='select', $d_item='', $pvep='no') {
 		'mw_wc_qbo_sync_queue_cron_interval_time' => isset($_POST['mw_wc_qbo_sync_queue_cron_interval_time'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_queue_cron_interval_time'])):'',
 		
 		'mw_wc_qbo_sync_inv_sr_txn_qb_class' => isset($_POST['mw_wc_qbo_sync_inv_sr_txn_qb_class'])?trim(sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_inv_sr_txn_qb_class']))):'',
-		'mw_wc_qbo_sync_inv_sr_txn_qb_department' => isset($_POST['mw_wc_qbo_sync_inv_sr_txn_qb_department'])?trim(sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_inv_sr_txn_qb_department']))):'',		
+		'mw_wc_qbo_sync_inv_sr_txn_qb_department' => isset($_POST['mw_wc_qbo_sync_inv_sr_txn_qb_department'])?trim(sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_inv_sr_txn_qb_department']))):'',
+		// Multi-select: array of def_id:val_id combos, persisted as comma-joined string.
+		'mw_wc_qbo_sync_inv_sr_txn_qb_dimension' => isset($_POST['mw_wc_qbo_sync_inv_sr_txn_qb_dimension'])
+			// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- sanitised on the following line / at point of use; the sniff only sees the access statement
+			? implode(',', array_filter(array_map(function($v){ return trim(sanitize_text_field($v)); }, (array) wp_unslash($_POST['mw_wc_qbo_sync_inv_sr_txn_qb_dimension']))))
+			: '',
 		
 		'mw_wc_qbo_sync_disable_realtime_sync' => isset($_POST['mw_wc_qbo_sync_disable_realtime_sync'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_disable_realtime_sync'])):'false',
 		
@@ -854,14 +967,14 @@ public function get_select2_js($item='select', $d_item='', $pvep='no') {
 		'mw_wc_qbo_sync_save_log_for' => isset($_POST['mw_wc_qbo_sync_save_log_for'])?(int) sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_save_log_for'])):'',
 		'mw_wc_qbo_sync_wc_qbo_product_desc' => isset($_POST['mw_wc_qbo_sync_wc_qbo_product_desc'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_wc_qbo_product_desc'])):'false',
 		'mw_wc_qbo_sync_auto_refresh' => isset($_POST['mw_wc_qbo_sync_auto_refresh'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_auto_refresh'])):'false',
-		'mw_wc_qbo_sync_admin_email' => isset($_POST['mw_wc_qbo_sync_admin_email'])?sanitize_email(wp_unslash($_POST['mw_wc_qbo_sync_admin_email'])):'',
+		// Dropdown value is a WordPress user ID (see get_admin_user_dropdown_list()), not an email; sanitize as an int. sanitize_email() wiped the ID to ''.
+		'mw_wc_qbo_sync_admin_email' => isset($_POST['mw_wc_qbo_sync_admin_email'])?absint(wp_unslash($_POST['mw_wc_qbo_sync_admin_email'])):0,
 		//'mw_wc_qbo_sync_customer_qbo_check' => isset($_POST['mw_wc_qbo_sync_customer_qbo_check'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_customer_qbo_check'])):'',
 		'mw_wc_qbo_sync_customer_qbo_check' => 'true',
 		'mw_wc_qbo_sync_customer_qbo_check_ship_addr' => isset($_POST['mw_wc_qbo_sync_customer_qbo_check_ship_addr'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_customer_qbo_check_ship_addr'])):'false',
 		
 		'mw_wc_qbo_sync_customer_match_by_name' => isset($_POST['mw_wc_qbo_sync_customer_match_by_name'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_customer_match_by_name'])):'false',
 		
-		'mw_wc_qbo_sync_select2_status' => isset($_POST['mw_wc_qbo_sync_select2_status'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_select2_status'])):'false',
 		'mw_wc_qbo_sync_select2_ajax' => isset($_POST['mw_wc_qbo_sync_select2_ajax'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_select2_ajax'])):'false',
 		'mw_wc_qbo_sync_orders_to_specific_cust' => intval(isset($_POST['mw_wc_qbo_sync_orders_to_specific_cust'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_orders_to_specific_cust'])):''),
 		'mw_wc_qbo_sync_orders_to_specific_cust_opt' => isset($_POST['mw_wc_qbo_sync_orders_to_specific_cust_opt'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_orders_to_specific_cust_opt'])):'false',
@@ -893,13 +1006,17 @@ public function get_select2_js($item='select', $d_item='', $pvep='no') {
 		'mw_wc_qbo_sync_qb_pmnt_ref_num_vf' => isset($_POST['mw_wc_qbo_sync_qb_pmnt_ref_num_vf'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_qb_pmnt_ref_num_vf'])):'',
 		
 		//
-		'mw_wc_qbo_sync_qb_o_print_status_v' => isset($_POST['mw_wc_qbo_sync_qb_o_print_status_v'])?sanitize_text_field($_POST['mw_wc_qbo_sync_qb_o_print_status_v']):'',
+		'mw_wc_qbo_sync_qb_o_print_status_v' => isset($_POST['mw_wc_qbo_sync_qb_o_print_status_v'])?sanitize_text_field( wp_unslash( $_POST['mw_wc_qbo_sync_qb_o_print_status_v'] ) ):'',
 		'mw_wc_qbo_sync_qb_etpe_ops_o' => isset($_POST['mw_wc_qbo_sync_qb_etpe_ops_o'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_qb_etpe_ops_o'])):'',
 		'mw_wc_qbo_sync_qb_soli_sv' => isset($_POST['mw_wc_qbo_sync_qb_soli_sv'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_qb_soli_sv'])):'',
 		
 		'mw_wc_qbo_sync_wolim_iqilid_desc' => isset($_POST['mw_wc_qbo_sync_wolim_iqilid_desc'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_wolim_iqilid_desc'])):'false',
-		//
+
 		'mw_wc_qbo_sync_oaslim_iqbld' => isset($_POST['mw_wc_qbo_sync_oaslim_iqbld'])?sanitize_text_field(trim(wp_unslash($_POST['mw_wc_qbo_sync_oaslim_iqbld']))):'', // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		
+		'mw_wc_qbo_sync_discount_as_separate_line_item' => isset($_POST['mw_wc_qbo_sync_discount_as_separate_line_item'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_discount_as_separate_line_item'])):'false',
+
+		'mw_wc_qbo_sync_default_quickBooks_discount_line_item' => isset($_POST['mw_wc_qbo_sync_default_quickBooks_discount_line_item'])?(int) $_POST['mw_wc_qbo_sync_default_quickBooks_discount_line_item']:0,
 		
 		'mw_wc_qbo_sync_send_inv_sr_afsi_qb_option' => isset($_POST['mw_wc_qbo_sync_send_inv_sr_afsi_qb_option'])?sanitize_text_field(wp_unslash($_POST['mw_wc_qbo_sync_send_inv_sr_afsi_qb_option'])):'d_n_e',
 		
@@ -982,6 +1099,9 @@ public function get_select2_js($item='select', $d_item='', $pvep='no') {
 		'mw_wc_qbo_sync_default_coupon_code',
 		'mw_wc_qbo_sync_default_shipping_product',
 		'mw_wc_qbo_sync_txn_fee_li_qbo_item',
+
+		'mw_wc_qbo_sync_discount_as_separate_line_item',
+		'mw_wc_qbo_sync_default_quickBooks_discount_line_item',
 		
 		'mw_wc_qbo_sync_order_as_sales_receipt',
 		'mw_wc_qbo_sync_invoice_min_id',
@@ -995,6 +1115,8 @@ public function get_select2_js($item='select', $d_item='', $pvep='no') {
 		'mw_wc_qbo_sync_onli_qbo_product',
 		
 		'mw_wc_qbo_sync_use_qb_next_ord_num_iowon',
+		'mw_wc_qbo_sync_use_wc_custom_order_number',
+		'mw_wc_qbo_sync_order_doc_num_prefix',
 		'mw_wc_qbo_sync_invoice_memo_statement',
 		'mw_wc_qbo_sync_invoice_date',
 		'mw_wc_qbo_sync_tax_rule',
@@ -1023,6 +1145,7 @@ public function get_select2_js($item='select', $d_item='', $pvep='no') {
 		'mw_wc_qbo_sync_produc_push_purchase_desc_field',
 		'mw_wc_qbo_sync_product_pull_wpn_field',
 		'mw_wc_qbo_sync_product_push_qpn_field',
+		'mw_wc_qbo_sync_product_push_qsku_field',
 		
 		'mw_wc_qbo_sync_auto_pull_client',
 		'mw_wc_qbo_sync_auto_pull_invoice',
@@ -1047,7 +1170,6 @@ public function get_select2_js($item='select', $d_item='', $pvep='no') {
 		'mw_wc_qbo_sync_auto_refresh',
 		'mw_wc_qbo_sync_admin_email',
 		'mw_wc_qbo_sync_customer_qbo_check',
-		'mw_wc_qbo_sync_select2_status',
 		'mw_wc_qbo_sync_select2_ajax',
 		'mw_wc_qbo_sync_orders_to_specific_cust',
 		'mw_wc_qbo_sync_orders_to_specific_cust_opt',
@@ -1115,6 +1237,7 @@ public function get_select2_js($item='select', $d_item='', $pvep='no') {
 		'mw_wc_qbo_sync_queue_cron_interval_time',
 		'mw_wc_qbo_sync_inv_sr_txn_qb_class',
 		'mw_wc_qbo_sync_inv_sr_txn_qb_department',
+		'mw_wc_qbo_sync_inv_sr_txn_qb_dimension',
 		'mw_wc_qbo_sync_qbo_inventory_start_date',
 		'mw_wc_qbo_sync_compt_wapnt_li_date',
 		'mw_wc_qbo_sync_os_mapped_not_matched_invt_lvl',
@@ -1198,5 +1321,101 @@ public function get_select2_js($item='select', $d_item='', $pvep='no') {
 
 	public function use_new_dash_license_url(){
 		return true;
+	}
+
+	/**
+	 * Encrypt sensitive data using AES-256-CBC
+	 *
+	 * @param string $value The value to encrypt
+	 * @return string Encrypted value in format: iv:encrypted_data (base64 encoded)
+	 */
+	public function encrypt_secret( $value ) {
+		if ( empty( $value ) ) {
+			return '';
+		}
+
+		// Use WordPress AUTH_KEY as encryption key
+		if ( ! defined( 'AUTH_KEY' ) || empty( AUTH_KEY ) ) {
+			// Fallback to base64 if no AUTH_KEY defined
+			return base64_encode( $value );
+		}
+
+		// Check if OpenSSL is available
+		if ( ! function_exists( 'openssl_encrypt' ) ) {
+			// Fallback to base64 if OpenSSL not available
+			return base64_encode( $value );
+		}
+
+		$key = hash( 'sha256', AUTH_KEY, true );
+		$iv = openssl_random_pseudo_bytes( 16 );
+
+		$encrypted = openssl_encrypt(
+			$value,
+			'AES-256-CBC',
+			$key,
+			OPENSSL_RAW_DATA,
+			$iv
+		);
+
+		if ( $encrypted === false ) {
+			// Encryption failed, use base64 fallback
+			return base64_encode( $value );
+		}
+
+		// Return IV + encrypted data, base64 encoded
+		return base64_encode( $iv . $encrypted );
+	}
+
+	/**
+	 * Decrypt sensitive data encrypted with encrypt_secret
+	 *
+	 * @param string $encrypted The encrypted value
+	 * @return string Decrypted value
+	 */
+	public function decrypt_secret( $encrypted ) {
+		if ( empty( $encrypted ) ) {
+			return '';
+		}
+
+		// Use WordPress AUTH_KEY as encryption key
+		if ( ! defined( 'AUTH_KEY' ) || empty( AUTH_KEY ) ) {
+			// Try base64 decode for fallback values
+			$decoded = base64_decode( $encrypted, true );
+			return $decoded !== false ? $decoded : $encrypted;
+		}
+
+		// Check if OpenSSL is available
+		if ( ! function_exists( 'openssl_decrypt' ) ) {
+			// Try base64 decode for fallback values
+			$decoded = base64_decode( $encrypted, true );
+			return $decoded !== false ? $decoded : $encrypted;
+		}
+
+		$data = base64_decode( $encrypted, true );
+		if ( $data === false || strlen( $data ) < 17 ) {
+			// Not properly encrypted, might be plaintext or base64 only
+			$decoded = base64_decode( $encrypted, true );
+			return $decoded !== false ? $decoded : $encrypted;
+		}
+
+		$key = hash( 'sha256', AUTH_KEY, true );
+		$iv = substr( $data, 0, 16 );
+		$ciphertext = substr( $data, 16 );
+
+		$decrypted = openssl_decrypt(
+			$ciphertext,
+			'AES-256-CBC',
+			$key,
+			OPENSSL_RAW_DATA,
+			$iv
+		);
+
+		if ( $decrypted === false ) {
+			// Decryption failed, try base64 fallback
+			$decoded = base64_decode( $encrypted, true );
+			return $decoded !== false ? $decoded : $encrypted;
+		}
+
+		return $decrypted;
 	}
 }

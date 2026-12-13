@@ -30,6 +30,10 @@ $disable_this_section = true;
 $is_plg_lc_p_l = $MSQS_QL->is_plg_lc_p_l();
 $is_plg_lc_p_r = $MSQS_QL->is_plg_lc_p_r();
 
+# Plan-gated settings render disabled with an explanation instead of being hidden. Refs #442
+$pg_note  = __( 'This setting is not included in your current plan - upgrade your plan to enable it.', 'mw_wc_qbo_sync' );
+$pg_title = __( 'Not included in your current plan - upgrade your plan to enable this setting.', 'mw_wc_qbo_sync' );
+
 $page_url = 'admin.php?page=myworks-wc-qbo-sync-settings';
 $selected_tab = (isset($_GET['selected_tab']))?$MSQS_QL->sanitize(sanitize_text_field(wp_unslash($_GET['selected_tab']))):'';
 
@@ -73,6 +77,13 @@ if($MSQS_QL->use_new_qbo_local_data('account') && $MSQS_QL->get_option('mw_wc_qb
 }
 
 if(isset($_POST['mw_wc_qbo_sync_settings']) && check_admin_referer( 'myworks_wc_qbo_sync_save_settings', 'map_wc_qbo_update_settings' )){
+	# A nonce proves intent, not authorization, and every page of this plugin is
+	# registered with the 'read' capability - so any logged-in user can reach this
+	# form. Require the WooCommerce capability before mutating anything. Refs #414
+	if ( ! current_user_can( 'manage_woocommerce' ) ) {
+		wp_die( esc_html__( 'You do not have permission to change these settings.', 'mw_wc_qbo_sync' ), '', array( 'response' => 403 ) );
+	}
+
 	/**/
 	if($_POST['mw_wc_qbo_sync_queue_cron_interval_time'] != $MSQS_QL->get_option('mw_wc_qbo_sync_queue_cron_interval_time')){
 		$cit = trim(sanitize_text_field($_POST['mw_wc_qbo_sync_queue_cron_interval_time']));
@@ -219,7 +230,7 @@ if(isset($_POST['mw_wc_qbo_sync_settings']) && check_admin_referer( 'myworks_wc_
 	
 	#New
 	$is_rewrite_r = false;
-	if($_POST['mw_wc_qbo_sync_wam_mng_inv_qrts'] != $MSQS_QL->get_option('mw_wc_qbo_sync_wam_mng_inv_qrts')){
+	if((isset($_POST['mw_wc_qbo_sync_wam_mng_inv_qrts'])?sanitize_text_field($_POST['mw_wc_qbo_sync_wam_mng_inv_qrts']):'') != $MSQS_QL->get_option('mw_wc_qbo_sync_wam_mng_inv_qrts')){
 		$is_rewrite_r = true;
 	}
 	
@@ -329,7 +340,12 @@ if(isset($_POST['mw_wc_qbo_sync_settings']) && check_admin_referer( 'myworks_wc_
 	$save_status = 'admin-success-green';
 	$MSQS_QL->set_session_val('settings_save_class',$save_status);
 	$MSQS_QL->set_session_val('settings_current_tab',isset($_POST['mw_qbo_sybc_settings_current_tab'])?sanitize_text_field($_POST['mw_qbo_sybc_settings_current_tab']):'mw_qbo_sybc_settings_tab_one');
-	
+
+	// Track Mixpanel event
+	if ( class_exists( 'MyWorks_WC_QBO_Sync_Mixpanel_Integration' ) ) {
+		MyWorks_WC_QBO_Sync_Mixpanel_Integration::track_event( 'Settings: Saved' );
+	}
+
 	$MSQS_QL->redirect($page_url);
 }
 $save_status = $MSQS_QL->get_session_val('settings_save_class','',true);
@@ -345,6 +361,11 @@ $admin_settings_data = MyWorks_WC_QBO_Sync_Admin::admin_settings_get($option_key
 $mw_qbo_product_list = '';
 if(!$MSQS_QL->option_checked('mw_wc_qbo_sync_select2_ajax')){
 	$mw_qbo_product_list = $MSQS_QL->get_product_dropdown_list('');
+}
+
+$mw_qbo_non_inventory_product_list = '';
+if(!$MSQS_QL->option_checked('mw_wc_qbo_sync_select2_ajax')){
+	$mw_qbo_non_inventory_product_list = $MSQS_QL->get_non_inventory_product_dropdown_list('');
 }
 
 //
@@ -378,6 +399,8 @@ if(!$MSQS_QL->option_checked('mw_wc_qbo_sync_select2_ajax')){
 	$list_selected.='jQuery(\'#mw_wc_qbo_sync_txn_fee_li_qbo_item\').val('.$admin_settings_data['mw_wc_qbo_sync_txn_fee_li_qbo_item'].');';
 	
 	$list_selected.='jQuery(\'#mw_wc_qbo_sync_onli_qbo_product\').val('.$admin_settings_data['mw_wc_qbo_sync_onli_qbo_product'].');';
+
+	$list_selected.='jQuery(\'#mw_wc_qbo_sync_default_quickBooks_discount_line_item\').val('.$admin_settings_data['mw_wc_qbo_sync_default_quickBooks_discount_line_item'].');';
 	
 	
 }
@@ -622,7 +645,7 @@ $wu_roles = get_editable_roles();
 									</td>
                                     <td>
                                         <div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
-										  <span class="tooltiptext"><?php echo esc_html__('Choose a QuickBooks Online Product to fallback to in invoice line items for unmapped Coupon Codes.','mw_wc_qbo_sync') ?></span>
+										  <span class="tooltiptext"><?php echo esc_html__('Choose a QuickBooks Online Product to fallback to in invoice line items for unmapped Coupons.','mw_wc_qbo_sync') ?></span>
 										</div>
                                     </td>
 								</tr>
@@ -768,25 +791,20 @@ $wu_roles = get_editable_roles();
 													<input id="wo_qsa_sr" value="SalesReceipt" name="mw_wc_qbo_sync_order_qbo_sync_as" type="radio" <?php if($wo_qsa=='SalesReceipt'){echo 'checked="checked"';}?>>
 													<label for="wo_qsa_sr" onclick="">SalesReceipt</label>
 													
-													<?php if(!$is_plg_lc_p_l):?>
-													<input id="wo_qsa_est" value="Estimate" name="mw_wc_qbo_sync_order_qbo_sync_as" type="radio" <?php if($wo_qsa=='Estimate'){echo 'checked="checked"';}?>>
-													<label for="wo_qsa_est" onclick="">Estimate</label>
-													<?php endif;?>
+													<input id="wo_qsa_est" value="Estimate" name="mw_wc_qbo_sync_order_qbo_sync_as" type="radio" <?php if($wo_qsa=='Estimate'){echo 'checked="checked"';}?><?php if($is_plg_lc_p_l){echo ' disabled="disabled"';}?>>
+													<label for="wo_qsa_est" onclick=""<?php if($is_plg_lc_p_l){echo ' title="'.esc_attr($pg_title).'"';}?>>Estimate</label>
 													
-													<?php if(!$is_plg_lc_p_l):?>
 													<?php if(is_array($wu_roles) && count($wu_roles)):?>
-													<input id="wo_qsa_vpr" value="Per Role" name="mw_wc_qbo_sync_order_qbo_sync_as" type="radio" <?php if($wo_qsa=='Per Role'){echo 'checked="checked"';}?>>
-													<label for="wo_qsa_vpr" onclick="">Per Role</label>
+													<input id="wo_qsa_vpr" value="Per Role" name="mw_wc_qbo_sync_order_qbo_sync_as" type="radio" <?php if($wo_qsa=='Per Role'){echo 'checked="checked"';}?><?php if($is_plg_lc_p_l){echo ' disabled="disabled"';}?>>
+													<label for="wo_qsa_vpr" onclick=""<?php if($is_plg_lc_p_l){echo ' title="'.esc_attr($pg_title).'"';}?>>Per Role</label>
 													<?php endif;?>
 													
-													<input id="wo_qsa_pg" value="Per Gateway" name="mw_wc_qbo_sync_order_qbo_sync_as" type="radio" <?php if($wo_qsa=='Per Gateway'){echo 'checked="checked"';}?>>
-													<label title="Coming Soon..." for="wo_qsa_pg" onclick="">Per Gateway</label>
-													<?php endif;?>
+													<input id="wo_qsa_pg" value="Per Gateway" name="mw_wc_qbo_sync_order_qbo_sync_as" type="radio" <?php if($wo_qsa=='Per Gateway'){echo 'checked="checked"';}?><?php if($is_plg_lc_p_l){echo ' disabled="disabled"';}?>>
+													<label for="wo_qsa_pg" onclick="" title="<?php echo $is_plg_lc_p_l ? esc_attr($pg_title) : esc_attr__('Coming Soon...','mw_wc_qbo_sync');?>">Per Gateway</label>
 													
 													<a></a>
 												</div>
 												
-												<?php if(!$MSQS_QL->is_plg_lc_p_l()):?>
 												<div id="mwoqsa_rm">
 													<?php
 													if($wo_qsa == 'Per Gateway'){
@@ -794,7 +812,6 @@ $wu_roles = get_editable_roles();
 													}
 													?>
 												</div>
-												<?php endif;?>
 												
 											</div>
 										</div>
@@ -807,7 +824,6 @@ $wu_roles = get_editable_roles();
 									</td>
 								</tr>
 								
-								<?php if(!$is_plg_lc_p_l):?>
 								<!--**-->
 								<?php
 									$qost_arr = array(
@@ -875,9 +891,7 @@ $wu_roles = get_editable_roles();
 									</td>
 								</tr>
 								<?php endif;?>
-								<?php endif;?>
 								
-								<?php if(!$is_plg_lc_p_l):?>
 								<?php if(!$MSQS_QL->get_qbo_company_setting('is_custom_txn_num_allowed')):?>
 								<tr>
 									<th class="title-description">
@@ -888,20 +902,57 @@ $wu_roles = get_editable_roles();
 										<div class="row">
 											<div class="input-field col s12 m12 l12">
 												<p>
-													<input type="checkbox" class="filled-in mwqs_st_chk  production-option" name="mw_wc_qbo_sync_use_qb_next_ord_num_iowon" id="mw_wc_qbo_sync_use_qb_next_ord_num_iowon" value="true" <?php if($admin_settings_data['mw_wc_qbo_sync_use_qb_next_ord_num_iowon']=='true') echo 'checked' ?>>
+													<input type="checkbox" class="filled-in mwqs_st_chk  production-option" name="mw_wc_qbo_sync_use_qb_next_ord_num_iowon" id="mw_wc_qbo_sync_use_qb_next_ord_num_iowon" value="true" <?php if($admin_settings_data['mw_wc_qbo_sync_use_qb_next_ord_num_iowon']=='true') echo 'checked' ?><?php if($is_plg_lc_p_l){echo ' disabled="disabled"';}?>>
 												</p>
 											</div>
 										</div>
 									</td>
 									<td>
 										<div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
-										  <span class="tooltiptext"><?php echo esc_html__('Check to sync orders to QuickBooks using the NEXT QuickBooks Invoice/Sales Receipt # - instead of the WooCommerce order number.','mw_wc_qbo_sync') ?></span>
+										  <span class="tooltiptext"><?php echo esc_html__('Check to sync orders to QuickBooks using the NEXT QuickBooks Invoice/Sales Receipt # - instead of the WooCommerce order number.','mw_wc_qbo_sync') ?><?php if($is_plg_lc_p_l){echo ' '.esc_html($pg_note);}?></span>
 										</div>
 									</td>
 								</tr>
 								<?php endif;?>
-								
-								<?php if(!$is_plg_lc_p_r):?>
+
+								<tr>
+									<th class="title-description">
+								    	<?php echo esc_html__('Use WooCommerce Custom Order Number','mw_wc_qbo_sync') ?>
+								    </th>
+									<td>
+										<div class="row">
+											<div class="input-field col s12 m12 l12">
+												<p>
+													<input type="checkbox" class="filled-in mwqs_st_chk  production-option" name="mw_wc_qbo_sync_use_wc_custom_order_number" id="mw_wc_qbo_sync_use_wc_custom_order_number" value="true" <?php if($admin_settings_data['mw_wc_qbo_sync_use_wc_custom_order_number']=='true') echo 'checked' ?><?php if($is_plg_lc_p_l){echo ' disabled="disabled"';}?>>
+												</p>
+											</div>
+										</div>
+									</td>
+									<td>
+										<div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
+										  <span class="tooltiptext"><?php echo esc_html__('When enabled, orders sync to QuickBooks using the custom order number from a supported plugin (WooCommerce Sequential Order Numbers / Pro, WebToffee Sequential Order Number, or Custom Order Numbers for WooCommerce by WPFactory) instead of the WooCommerce Order ID. Other plugins can be supported via the Compatibility page custom meta key field.','mw_wc_qbo_sync') ?><?php if($is_plg_lc_p_l){echo ' '.esc_html($pg_note);}?></span>
+										</div>
+									</td>
+								</tr>
+
+								<tr id="mw_order_doc_num_prefix_tr">
+									<th class="title-description">
+								    	<?php echo esc_html__('Prefix for Order Number in QuickBooks','mw_wc_qbo_sync') ?>
+								    </th>
+									<td>
+										<div class="row">
+											<div class="input-field col s12 m12 l12">
+												<input type="text" class="mwqs_st_txt production-option" name="mw_wc_qbo_sync_order_doc_num_prefix" id="mw_wc_qbo_sync_order_doc_num_prefix" value="<?php echo esc_attr($admin_settings_data['mw_wc_qbo_sync_order_doc_num_prefix']); ?>" placeholder="e.g. WOO-" <?php if($is_plg_lc_p_l || $admin_settings_data['mw_wc_qbo_sync_use_qb_next_ord_num_iowon']=='true'){echo 'disabled';} ?>>
+											</div>
+										</div>
+									</td>
+									<td>
+										<div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
+										  <span class="tooltiptext"><?php echo esc_html__('If a prefix is set here, it would be used at the beginning of the order number created in QuickBooks. Note: this option is not available when "Use Next QuickBooks Order #" is enabled.','mw_wc_qbo_sync') ?><?php if($is_plg_lc_p_l){echo ' '.esc_html($pg_note);}?></span>
+										</div>
+									</td>
+								</tr>
+
 								<!--PO-->
 								<tr>
 									<th class="title-description">
@@ -912,14 +963,14 @@ $wu_roles = get_editable_roles();
 										<div class="row">
 											<div class="input-field col s12 m12 l12">
 												<p>
-													<input type="checkbox" class="filled-in mwqs_st_chk  production-option" name="mw_wc_qbo_sync_po_sync_after_ord_ed" id="mw_wc_qbo_sync_po_sync_after_ord_ed" value="true" <?php if($admin_settings_data['mw_wc_qbo_sync_po_sync_after_ord_ed']=='true') echo 'checked' ?>>
+													<input type="checkbox" class="filled-in mwqs_st_chk  production-option" name="mw_wc_qbo_sync_po_sync_after_ord_ed" id="mw_wc_qbo_sync_po_sync_after_ord_ed" value="true" <?php if($admin_settings_data['mw_wc_qbo_sync_po_sync_after_ord_ed']=='true') echo 'checked' ?><?php if($is_plg_lc_p_l || $is_plg_lc_p_r){echo ' disabled="disabled"';}?>>
 												</p>
 											</div>
 										</div>
 									</td>
 									<td>
 										<div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
-										  <span class="tooltiptext"><?php echo esc_html__('If enabled, a purchase order will sync to QuickBooks along with the WooCommerce order.','mw_wc_qbo_sync') ?></span>
+										  <span class="tooltiptext"><?php echo esc_html__('If enabled, a purchase order will sync to QuickBooks along with the WooCommerce order.','mw_wc_qbo_sync') ?><?php if($is_plg_lc_p_l || $is_plg_lc_p_r){echo ' '.esc_html($pg_note);}?></span>
 										</div>
 									</td>
 								</tr>
@@ -933,7 +984,7 @@ $wu_roles = get_editable_roles();
 										<div class="row">
 											<div class="input-field col s12 m12 l12">
 												<p>
-													<select name="mw_wc_qbo_sync_po_sync_after_ord_qb_vendor" id="mw_wc_qbo_sync_po_sync_after_ord_qb_vendor" class="filled-in production-option mw_wc_qbo_sync_select">
+													<select name="mw_wc_qbo_sync_po_sync_after_ord_qb_vendor" id="mw_wc_qbo_sync_po_sync_after_ord_qb_vendor" class="filled-in production-option mw_wc_qbo_sync_select"<?php if($is_plg_lc_p_l || $is_plg_lc_p_r){echo ' disabled="disabled"';}?>>
 													<option value=""></option>
 										            <?php echo !empty($qbo_vendor_options) ? $qbo_vendor_options : ''; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
 										            </select>
@@ -943,7 +994,7 @@ $wu_roles = get_editable_roles();
 									</td>
                                     <td>
                                         <div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
-										  <span class="tooltiptext"><?php echo esc_html__('QuickBooks Vendor for Purchase Orders.','mw_wc_qbo_sync') ?></span>
+										  <span class="tooltiptext"><?php echo esc_html__('QuickBooks Vendor for Purchase Orders.','mw_wc_qbo_sync') ?><?php if($is_plg_lc_p_l || $is_plg_lc_p_r){echo ' '.esc_html($pg_note);}?></span>
 										</div>
                                     </td>
 								</tr>
@@ -957,7 +1008,7 @@ $wu_roles = get_editable_roles();
 										<div class="row">
 											<div class="input-field col s12 m12 l12">
 												<p>
-													<select name="mw_wc_qbo_sync_po_sync_after_ord_pa_acc" id="mw_wc_qbo_sync_po_sync_after_ord_pa_acc" class="filled-in production-option mw_wc_qbo_sync_select dd_popafnp">
+													<select name="mw_wc_qbo_sync_po_sync_after_ord_pa_acc" id="mw_wc_qbo_sync_po_sync_after_ord_pa_acc" class="filled-in production-option mw_wc_qbo_sync_select dd_popafnp"<?php if($is_plg_lc_p_l || $is_plg_lc_p_r){echo ' disabled="disabled"';}?>>
 													<option value=""></option>
 										            <?php echo !empty($get_account_dropdown_list) ? $get_account_dropdown_list : ''; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
 										            </select>
@@ -967,12 +1018,10 @@ $wu_roles = get_editable_roles();
 									</td>
                                     <td>
                                         <div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
-										  <span class="tooltiptext"><?php echo esc_html__('QuickBooks Accounts Payable Account for Purchase Orders.','mw_wc_qbo_sync') ?></span>
+										  <span class="tooltiptext"><?php echo esc_html__('QuickBooks Accounts Payable Account for Purchase Orders.','mw_wc_qbo_sync') ?><?php if($is_plg_lc_p_l || $is_plg_lc_p_r){echo ' '.esc_html($pg_note);}?></span>
 										</div>
                                     </td>
 								</tr>
-								<?php endif;?>
-								<?php endif;?>
 								
 								<?php if(!$setting_removed):?>
 								<tr>
@@ -1092,9 +1141,8 @@ $wu_roles = get_editable_roles();
 									</td>
 								</tr>
 								
-								<?php if(!$is_plg_lc_p_l):?>
 								<?php 
-								if($MSQS_QL->get_qbo_company_setting('ClassTrackingPerTxn') || $MSQS_QL->get_qbo_company_setting('ClassTrackingPerTxnLine')):
+								if(!$MSQS_QL->is_ies_company() && ($MSQS_QL->get_qbo_company_setting('ClassTrackingPerTxn') || $MSQS_QL->get_qbo_company_setting('ClassTrackingPerTxnLine'))):
 								?>
 								<tr>
 									<th class="title-description">
@@ -1105,7 +1153,7 @@ $wu_roles = get_editable_roles();
 										<div class="row">
 											<div class="input-field col s12 m12 l12">
 												<p>
-													<select name="mw_wc_qbo_sync_inv_sr_txn_qb_class" id="mw_wc_qbo_sync_inv_sr_txn_qb_class" class="filled-in production-option mw_wc_qbo_sync_select">
+													<select name="mw_wc_qbo_sync_inv_sr_txn_qb_class" id="mw_wc_qbo_sync_inv_sr_txn_qb_class" class="filled-in production-option mw_wc_qbo_sync_select"<?php if($is_plg_lc_p_l){echo ' disabled="disabled"';}?>>
 													<option value=""></option>
 										            <?php echo $MSQS_QL->get_class_dropdown_list($admin_settings_data['mw_wc_qbo_sync_inv_sr_txn_qb_class'],true); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
 										            </select>
@@ -1115,11 +1163,10 @@ $wu_roles = get_editable_roles();
 									</td>
                                     <td>
                                         <div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
-										  <span class="tooltiptext"><?php echo esc_html__('Select a QuickBooks Class to use by default for any line items NOT mapped to a specific class in MyWorks Sync > Map.','mw_wc_qbo_sync') ?></span>
+										  <span class="tooltiptext"><?php echo esc_html__('Select a QuickBooks Class to use by default for any line items NOT mapped to a specific class in MyWorks Sync > Map.','mw_wc_qbo_sync') ?><?php if($is_plg_lc_p_l){echo ' '.esc_html($pg_note);}?></span>
 										</div>
                                     </td>
 								</tr>
-								<?php endif;?>
 								<?php endif;?>
 								
 								<?php 
@@ -1177,7 +1224,32 @@ $wu_roles = get_editable_roles();
                                     </td>
 								</tr>
 								<?php endif;?>
-								
+
+								<?php if($MSQS_QL->is_ies_company()): ?>
+								<tr>
+									<th class="title-description">
+								    	<?php echo esc_html__('Default QuickBooks Dimension','mw_wc_qbo_sync') ?>
+
+								    </th>
+									<td>
+										<div class="row">
+											<div class="input-field col s12 m12 l12">
+												<p>
+													<select multiple="multiple" name="mw_wc_qbo_sync_inv_sr_txn_qb_dimension[]" id="mw_wc_qbo_sync_inv_sr_txn_qb_dimension" class="filled-in production-option mw_wc_qbo_sync_select">
+										            <?php echo $MSQS_QL->get_dimension_dropdown_list($admin_settings_data['mw_wc_qbo_sync_inv_sr_txn_qb_dimension'],true); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
+										            </select>
+												</p>
+											</div>
+										</div>
+									</td>
+                                    <td>
+                                        <div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
+										  <span class="tooltiptext"><?php echo esc_html__('Pick a value from each QuickBooks Dimension to use by default for any line items NOT mapped to a specific dimension in MyWorks Sync > Map. One value per Dimension definition.','mw_wc_qbo_sync') ?></span>
+										</div>
+                                    </td>
+								</tr>
+								<?php endif; ?>
+
 								<tr>
 									<th class="title-description">
 								    	<?php echo esc_html__('Block syncing orders before ID','mw_wc_qbo_sync') ?>
@@ -1217,7 +1289,6 @@ $wu_roles = get_editable_roles();
 									</td>
 								</tr>
 								
-								<?php if(!$is_plg_lc_p_l):?>
 								<!--New-->
 								<tr>
 									<th class="title-description">
@@ -1362,7 +1433,6 @@ $wu_roles = get_editable_roles();
 										</div>
 									</td>
 								</tr>
-								<?php endif;?>
 								<?php endif;?>
 								
 								<?php if(!$setting_removed):?>
@@ -1673,6 +1743,64 @@ $wu_roles = get_editable_roles();
 										</div>
 									</td>
 								</tr>
+
+								<tr>
+									<th class="title-description">
+								    	<?php echo esc_html__('Sync Discounts as separate line item','mw_wc_qbo_sync'); ?>
+								    </th>
+									<td>
+										<div class="row">
+											<div class="input-field col s12 m12 l12">
+												<p>
+													<input type="checkbox" class="filled-in mwqs_st_chk  production-option" name="mw_wc_qbo_sync_discount_as_separate_line_item" id="mw_wc_qbo_sync_discount_as_separate_line_item" value="true" <?php if($admin_settings_data['mw_wc_qbo_sync_discount_as_separate_line_item']=='true') echo 'checked' ?>>
+												</p>
+											</div>
+										</div>
+									</td>
+									<td>
+										<div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
+										  <span class="tooltiptext"><?php echo esc_html__('Turn on to sync Discounts as separate line item.','mw_wc_qbo_sync'); ?></span>
+										</div>
+									</td>
+								</tr>
+
+								<tr id="mw_wc_qbo_sync_discount_as_separate_line_item_option_tr" <?php if($admin_settings_data['mw_wc_qbo_sync_discount_as_separate_line_item'] !='true') echo 'style="display:none;"' ?>>
+									<th class="title-description">
+								    	<?php echo esc_html__('Default QuickBooks Discount Line Item','mw_wc_qbo_sync'); ?>
+								    </th>
+									<td>
+										<div class="row">
+											<div class="input-field col s12 m12 l12">
+												<p>													
+													<?php
+														$dd_options = '<option value=""></option>';
+														$dd_ext_class = '';
+														if($MSQS_QL->option_checked('mw_wc_qbo_sync_select2_ajax')){
+															$dd_ext_class = 'mwqs_dynamic_select';
+															if((int) $admin_settings_data['mw_wc_qbo_sync_default_quickBooks_discount_line_item']){
+																$itemid = (int) $admin_settings_data['mw_wc_qbo_sync_default_quickBooks_discount_line_item'];
+																$qb_item_name = $MSQS_QL->get_field_by_val($wpdb->prefix.'mw_wc_qbo_sync_qbo_items','name','itemid',$itemid);
+																if($qb_item_name!=''){
+																	$dd_options = '<option value="'.$itemid.'">'.$MSQS_QL->escape($qb_item_name).'</option>';
+																}
+															}
+														}else{
+															$dd_options.=$MSQS_QL->option_html($admin_settings_data['mw_wc_qbo_sync_default_quickBooks_discount_line_item'],$wpdb->prefix.'mw_wc_qbo_sync_qbo_items','itemid','name','','name ASC','',true);
+														}
+													?>
+													<select name="mw_wc_qbo_sync_default_quickBooks_discount_line_item" id="mw_wc_qbo_sync_default_quickBooks_discount_line_item" class="filled-in production-option mw_wc_qbo_sync_select <?php echo esc_attr($dd_ext_class);?>">
+														<?php echo !empty($dd_options) ? $dd_options : ''; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
+													</select>
+												</p>
+											</div>
+										</div>
+									</td>
+									<td>
+										<div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
+										  <span class="tooltiptext"><?php echo esc_html__('Select Default QuickBooks Discount Line Item','mw_wc_qbo_sync') ?></span>
+										</div>
+									</td>
+								</tr>
 								
 								<tr>
 									<th class="title-description">
@@ -1792,7 +1920,6 @@ $wu_roles = get_editable_roles();
                                     </td>
 								</tr>
 								
-								<?php if(!$MSQS_QL->is_plg_lc_p_l()):?>
 								<tr>
 									<th class="title-description">
 								    	<?php echo esc_html__('Sync transaction fee as negative line item within the order','mw_wc_qbo_sync') ?>
@@ -1802,14 +1929,14 @@ $wu_roles = get_editable_roles();
 										<div class="row">
 											<div class="input-field col s12 m12 l12">
 												<p>
-													<input type="checkbox" class="filled-in mwqs_st_chk  production-option" name="mw_wc_qbo_sync_sync_txn_fee_as_ng_li" id="mw_wc_qbo_sync_sync_txn_fee_as_ng_li" value="true" <?php if($admin_settings_data['mw_wc_qbo_sync_sync_txn_fee_as_ng_li']=='true') echo 'checked' ?>>
+													<input type="checkbox" class="filled-in mwqs_st_chk  production-option" name="mw_wc_qbo_sync_sync_txn_fee_as_ng_li" id="mw_wc_qbo_sync_sync_txn_fee_as_ng_li" value="true" <?php if($admin_settings_data['mw_wc_qbo_sync_sync_txn_fee_as_ng_li']=='true') echo 'checked' ?><?php if($is_plg_lc_p_l){echo ' disabled="disabled"';}?>>
 												</p>
 											</div>
 										</div>
 									</td>
 									<td>
 										<div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
-										  <span class="tooltiptext"><?php echo esc_html__('Sync transaction fee within the actual order as negative line item. If enabled, transaction fees will not sync as journal entry.','mw_wc_qbo_sync') ?></span>
+										  <span class="tooltiptext"><?php echo esc_html__('Sync transaction fee within the actual order as negative line item. If enabled, transaction fees will not sync as journal entry.','mw_wc_qbo_sync') ?><?php if($is_plg_lc_p_l){echo ' '.esc_html($pg_note);}?></span>
 										</div>
 									</td>
 								</tr>
@@ -1838,7 +1965,7 @@ $wu_roles = get_editable_roles();
 															$dd_options.=$mw_qbo_product_list;
 														}
 													?>
-													<select name="mw_wc_qbo_sync_txn_fee_li_qbo_item" id="mw_wc_qbo_sync_txn_fee_li_qbo_item" class="filled-in production-option mw_wc_qbo_sync_select <?php echo esc_attr($dd_ext_class);?>">
+													<select name="mw_wc_qbo_sync_txn_fee_li_qbo_item" id="mw_wc_qbo_sync_txn_fee_li_qbo_item" class="filled-in production-option mw_wc_qbo_sync_select <?php echo esc_attr($dd_ext_class);?>"<?php if($is_plg_lc_p_l){echo ' disabled="disabled"';}?>>
 														<?php echo !empty($dd_options) ? $dd_options : ''; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
 													</select>
 												</p>
@@ -1847,11 +1974,10 @@ $wu_roles = get_editable_roles();
 									</td>
                                     <td>
                                         <div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
-									  <span class="tooltiptext"><?php echo esc_html__('This is a QuickBooks Online Product that will be used for transaction fee line item.','mw_wc_qbo_sync') ?></span>
+									  <span class="tooltiptext"><?php echo esc_html__('This is a QuickBooks Online Product that will be used for transaction fee line item.','mw_wc_qbo_sync') ?><?php if($is_plg_lc_p_l){echo ' '.esc_html($pg_note);}?></span>
 									</div>
                                     </td>
 								</tr>
-								<?php endif;?>
 								
 								<tr>
 									<th class="title-description">
@@ -2225,6 +2351,36 @@ $wu_roles = get_editable_roles();
 										</td>
 									</tr>
 									
+									<?php
+										$wp_fields_fqsku = array(
+											'_sku' => 'SKU',
+											'_mpn' => 'MPN',
+										);
+									?>
+									
+									<tr>
+										<th class="title-description">
+											<?php echo esc_html__('WooCommerce field to sync with the QuickBooks product SKU','mw_wc_qbo_sync') ?>
+											
+										</th>
+										<td>
+											<div class="row">
+												<div class="input-field col s12 m12 l12">
+													<p>
+														<select name="mw_wc_qbo_sync_product_push_qsku_field" id="mw_wc_qbo_sync_product_push_qsku_field" class="filled-in production-option mw_wc_qbo_sync_select">
+														<?php $MSQS_QL->only_option($admin_settings_data['mw_wc_qbo_sync_product_push_qsku_field'],$wp_fields_fqsku)?>
+														</select>
+													</p>
+												</div>
+											</div>
+										</td>
+										<td>
+											<div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
+											  <span class="tooltiptext"><?php echo esc_html__('Choose which WooCommerce field pairs with the QuickBooks product SKU field, in both directions. Syncing a product to QuickBooks sends this field into the QuickBooks SKU, and syncing one back writes the QuickBooks SKU into it. QuickBooks Online has no separate MPN field, so the SKU field is where a part number has to go. With MPN chosen, a product created by a sync from QuickBooks gets no WooCommerce SKU, because the QuickBooks SKU holds a part number rather than a SKU. A QuickBooks item with an empty SKU leaves an existing MPN as it is rather than clearing it. WooCommerce 11.4 or later has a built-in MPN field; on earlier versions this finds only an MPN another extension has saved in the same field WooCommerce went on to use, and not one kept under a name of its own.','mw_wc_qbo_sync') ?></span>
+											</div>
+										</td>
+									</tr>
+
 									<tr>
 										<th class="title-description">
 											<?php echo esc_html__('Show only mapped products with different inventory levels','mw_wc_qbo_sync') ?><br><?php echo esc_html__('in Push > Inventory Levels.','mw_wc_qbo_sync') ?>
@@ -2724,12 +2880,6 @@ $wu_roles = get_editable_roles();
 										</div>
 									</td>
 								</tr>
-
-								<?php 
-									if($is_plg_lc_p_l){
-										$admin_settings_data['mw_wc_qbo_sync_all_order_to_customer'] = 'false';
-									}
-								?>
 
 								<!--Disabled if not already active or new setting enabled-->
 								<tr <?php if($admin_settings_data['mw_wc_qbo_sync_orders_to_specific_cust_opt']!='true' || $admin_settings_data['mw_wc_qbo_sync_all_order_to_customer'] == 'true') echo 'style="display: none;"' ?>>
@@ -3867,7 +4017,6 @@ $wu_roles = get_editable_roles();
 									</td>
 								</tr>
 								
-								<?php if(!$is_plg_lc_p_l && !$is_plg_lc_p_r):?>
 								<tr height="50">
 									<td colspan="3">
 										<b><?php echo esc_html__('Customer Account Area','mw_wc_qbo_sync') ?></b>										
@@ -3883,14 +4032,14 @@ $wu_roles = get_editable_roles();
 										<div class="row">
 											<div class="input-field col s12 m12 l12">
 												<p>
-													<input type="checkbox" class="filled-in mwqs_st_chk  production-option" name="mw_wc_qbo_sync_wam_mng_inv_ed" id="mw_wc_qbo_sync_wam_mng_inv_ed" value="true" <?php if($admin_settings_data['mw_wc_qbo_sync_wam_mng_inv_ed']=='true') echo 'checked' ?>>
+													<input type="checkbox" class="filled-in mwqs_st_chk  production-option" name="mw_wc_qbo_sync_wam_mng_inv_ed" id="mw_wc_qbo_sync_wam_mng_inv_ed" value="true" <?php if($admin_settings_data['mw_wc_qbo_sync_wam_mng_inv_ed']=='true') echo 'checked' ?><?php if($is_plg_lc_p_l || $is_plg_lc_p_r){echo ' disabled="disabled"';}?>>
 												</p>
 											</div>
 										</div>
 									</td>
 									<td>
 										<div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
-										  <span class="tooltiptext"><?php echo esc_html__('If enabled, an Invoices tab will be present in the front-end WooCommerce Account menu - where the customer can view/pay a list of invoices present in their QuickBooks Online customer account - based on their customer mapping in MyWorks Sync > Map > Customers.','mw_wc_qbo_sync') ?></span>
+										  <span class="tooltiptext"><?php echo esc_html__('If enabled, an Invoices tab will be present in the front-end WooCommerce Account menu - where the customer can view/pay a list of invoices present in their QuickBooks Online customer account - based on their customer mapping in MyWorks Sync > Map > Customers.','mw_wc_qbo_sync') ?><?php if($is_plg_lc_p_l || $is_plg_lc_p_r){echo ' '.esc_html($pg_note);}?></span>
 										</div>
 									</td>
 								</tr>
@@ -3918,7 +4067,7 @@ $wu_roles = get_editable_roles();
 									<td>
 										<div class="row">
 											<div class="input-field col s12 m12 l12">
-												<select name="mw_wc_qbo_sync_wam_mng_inv_qrts" id="mw_wc_qbo_sync_wam_mng_inv_qrts" class=" mw_wc_qbo_sync_select">
+												<select name="mw_wc_qbo_sync_wam_mng_inv_qrts" id="mw_wc_qbo_sync_wam_mng_inv_qrts" class=" mw_wc_qbo_sync_select"<?php if($is_plg_lc_p_l || $is_plg_lc_p_r){echo ' disabled="disabled"';}?>>
 									            <?php $MSQS_QL->only_option($wam_mng_inv_qrts,$qrts_arr)?>
 									            </select>
 											</div>
@@ -3926,11 +4075,10 @@ $wu_roles = get_editable_roles();
 									</td>
 									<td>
 										<div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
-										  <span class="tooltiptext"><?php echo esc_html__('Choose what to show in the account area','mw_wc_qbo_sync') ?></span>
+										  <span class="tooltiptext"><?php echo esc_html__('Choose what to show in the account area','mw_wc_qbo_sync') ?><?php if($is_plg_lc_p_l || $is_plg_lc_p_r){echo ' '.esc_html($pg_note);}?></span>
 										</div>
 									</td>
 								</tr>
-								<?php endif;?>
 								
 								<tr height="50">
 									<td colspan="3">
@@ -3965,26 +4113,6 @@ $wu_roles = get_editable_roles();
 									</td>									
 								</tr>
 
-								<tr>
-									<th class="title-description">
-								    	<?php echo esc_html__('Enable Select2 searchable dropdown style','mw_wc_qbo_sync') ?>
-								    	
-								    </th>
-									<td>
-										<div class="row">
-											<div class="input-field col s12 m12 l12">
-												<p>
-													<input type="checkbox" class="filled-in mwqs_st_chk  production-option" name="mw_wc_qbo_sync_select2_status" id="mw_wc_qbo_sync_select2_status" value="true" <?php if($admin_settings_data['mw_wc_qbo_sync_select2_status']=='true') echo 'checked' ?>>
-												</p>
-											</div>
-										</div>
-									</td>
-									<td>
-										<div class="material-icons tooltipped right tooltip"><?php echo esc_html__('?','mw_wc_qbo_sync') ?>
-										  <span class="tooltiptext"><?php echo esc_html__('This setting is on by default - to enable the Select2 dropdown style. Turn this off to display a normal dropdown for the plugin.','mw_wc_qbo_sync') ?></span>
-										</div>
-									</td>
-								</tr>
 								<tr>
 									<th class="title-description">
 								    	<?php echo esc_html__('Enable Optimized AJAX-Search-Only for Select2 Dropdowns (customer and product)','mw_wc_qbo_sync') ?>
@@ -4150,7 +4278,6 @@ $wu_roles = get_editable_roles();
 <script type="text/javascript">
 jQuery(document).ready(function($){
 	//
-	<?php if(!$is_plg_lc_p_l):?>
 	$("input:radio[name=mw_wc_qbo_sync_order_qbo_sync_as]").click(function(){
 		if($(this).attr('id') == 'wo_qsa_vpr'){
 			$('#wo_qsa_vpr_map_tr').fadeIn("slow");
@@ -4165,7 +4292,6 @@ jQuery(document).ready(function($){
 			$('#mwoqsa_rm').fadeOut("slow");
 		}
 	});
-	<?php endif;?>	
 	<?php if($selected_tab!=''):?>
 	if(jQuery('#mw_qbo_sybc_settings_tab_<?php echo esc_js($selected_tab);?>').length >0) {
 		jQuery('#mw_qbo_sybc_settings_tab_<?php echo esc_js($selected_tab);?>').trigger( "click" );
@@ -4196,6 +4322,44 @@ jQuery(document).ready(function($){
         }
     });
 	
+	/* Order number settings: disable (not hide) conflicting options to minimize user error.
+	   planGated is true when the plan does not include these settings - they are rendered
+	   disabled server-side and must stay that way, so the else branch below never re-enables
+	   them. Refs #442 */
+	var mwqsOrderNumberPlanGated = <?php echo $is_plg_lc_p_l ? 'true' : 'false'; ?>;
+
+	function mwqs_order_number_toggles() {
+		var useNext   = jQuery('#mw_wc_qbo_sync_use_qb_next_ord_num_iowon').is(':checked');
+		var useCustom = jQuery('#mw_wc_qbo_sync_use_wc_custom_order_number').is(':checked');
+
+		if (mwqsOrderNumberPlanGated) {
+			jQuery('#mw_wc_qbo_sync_use_qb_next_ord_num_iowon').bootstrapSwitch('disabled', true);
+			jQuery('#mw_wc_qbo_sync_use_wc_custom_order_number').bootstrapSwitch('disabled', true);
+			jQuery('#mw_wc_qbo_sync_order_doc_num_prefix').prop('disabled', true);
+			return;
+		}
+
+		if (useNext) {
+			// QuickBooks assigns the number: the custom order number and prefix do not apply.
+			jQuery('#mw_wc_qbo_sync_use_wc_custom_order_number').bootstrapSwitch('disabled', true);
+			jQuery('#mw_wc_qbo_sync_order_doc_num_prefix').prop('disabled', true);
+		} else if (useCustom) {
+			// Using the WooCommerce custom order number; the prefix can still be applied to it.
+			jQuery('#mw_wc_qbo_sync_use_qb_next_ord_num_iowon').bootstrapSwitch('disabled', true);
+			jQuery('#mw_wc_qbo_sync_order_doc_num_prefix').prop('disabled', false);
+		} else {
+			jQuery('#mw_wc_qbo_sync_use_qb_next_ord_num_iowon').bootstrapSwitch('disabled', false);
+			jQuery('#mw_wc_qbo_sync_use_wc_custom_order_number').bootstrapSwitch('disabled', false);
+			jQuery('#mw_wc_qbo_sync_order_doc_num_prefix').prop('disabled', false);
+		}
+	}
+
+	jQuery('#mw_wc_qbo_sync_use_qb_next_ord_num_iowon, #mw_wc_qbo_sync_use_wc_custom_order_number').on('switchChange.bootstrapSwitch', function (event, state) {
+		mwqs_order_number_toggles();
+    });
+
+	mwqs_order_number_toggles();
+
 	jQuery('#mw_wc_qbo_sync_po_sync_after_ord_ed').on('switchChange.bootstrapSwitch', function (event, state) {
 		if(jQuery(this).is(':checked')) {
           	jQuery('#mw_psaoqv_tr').fadeIn("slow");
@@ -4253,6 +4417,14 @@ jQuery(document).ready(function($){
         }
 	});
 
+	jQuery('#mw_wc_qbo_sync_discount_as_separate_line_item').on('switchChange.bootstrapSwitch', function (event, state) {		
+		if(jQuery("#mw_wc_qbo_sync_discount_as_separate_line_item").is(':checked')) {			
+			jQuery('#mw_wc_qbo_sync_discount_as_separate_line_item_option_tr').fadeIn("slow");
+        }else {
+			jQuery('#mw_wc_qbo_sync_discount_as_separate_line_item_option_tr').fadeOut("slow");	
+        }
+	});
+
 	//
 	jQuery('#mw_wc_qbo_sync_all_order_to_customer').on('switchChange.bootstrapSwitch', function (event, state) {
 		if(jQuery("#mw_wc_qbo_sync_all_order_to_customer").is(':checked')) {
@@ -4293,36 +4465,6 @@ jQuery(document).ready(function($){
 		}
 	});
 
-	//New
-	$('#mwqs_refresh_data_from_qbo_btn').removeAttr('disabled');
-	$('.mwqs_settings_refresh_qb_data').click(function(e){
-		e.preventDefault();
-		$('#mwqs_srqd_msg').html('Refreshing...');
-		var data = {
-			"action": 'mw_wc_qbo_sync_settings_refresh_qb_data',
-			"settings_refresh_qb_data": jQuery('#settings_refresh_qb_data').val(),
-		};
-		
-		jQuery.ajax({
-			type: "POST",
-			url: ajaxurl,
-			data: data,
-			cache:  false ,
-			//datatype: "json",
-			success: function(result){
-				if(result == 'Success'){	
-				jQuery('#mwqs_srqd_msg').html('Done');				 
-				location.reload();
-				}else{					
-				jQuery('#mwqs_srqd_msg').html('Something went wrong');
-				}				  
-			},
-			error: function(result) {					
-				jQuery('#mwqs_srqd_msg').html('Error!');
-			}
-		});
-	});
-	
 	/**/
 	$('.dd_dqsafnp option').filter(function() {
 		//!this.value || $.trim(this.value).length == 0 || $.trim(this.text).length == 0 || 
@@ -4389,3 +4531,9 @@ $( ".mwqs_datepicker" ).datepicker(
 </script>
 <?php echo $MWQS_OF->get_select2_js('.mw_wc_qbo_sync_select','qbo_product'); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Already sanitized in get_select2_js function ?>
 <?php echo $MWQS_OF->get_select2_js('.mw_wc_qbo_sync_select_cus','qbo_customer'); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Already sanitized in get_select2_js function ?>
+<?php
+// Track Mixpanel event
+if ( class_exists( 'MyWorks_WC_QBO_Sync_Mixpanel_Integration' ) ) {
+	MyWorks_WC_QBO_Sync_Mixpanel_Integration::track_event( 'Settings: Viewed' );
+}
+?>

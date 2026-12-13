@@ -20,6 +20,13 @@ function validate_table_name($table_name, $wpdb) {
 
 //
 if ( ! empty( $_POST ) && check_admin_referer( 'myworks_wc_qbo_sync_map_wc_qbo_vendor', 'map_wc_qbo_vendor' ) ) {
+	# A nonce proves intent, not authorization, and every page of this plugin is
+	# registered with the 'read' capability - so any logged-in user can reach this
+	# form. Require the WooCommerce capability before mutating anything. Refs #414
+	if ( ! current_user_can( 'manage_woocommerce' ) ) {
+		wp_die( esc_html__( 'You do not have permission to change these mappings.', 'mw_wc_qbo_sync' ), '', array( 'response' => 403 ) );
+	}
+
 	//$MSQS_QL->_p($_POST);
 	$item_ids = array();
 	foreach ($_POST as $key=>$value){
@@ -203,7 +210,7 @@ $selected_options_script = '';
 				
 				<br />
 
-				<div class="col col-m">
+				<div class="col col-m" style="display: none;">
 				<h5><?php esc_html_e( 'Clear All Vendors Mappings', 'mw_wc_qbo_sync' );?></h5>
 				<?php wp_nonce_field( 'myworks_wc_qbo_sync_clear_all_mappings_vendors', 'clear_all_mappings_vendors' ); ?>
 				<button id="mwqs_cacm_btn"><?php esc_html_e( 'Clear Mappings', 'mw_wc_qbo_sync' );?></button>
@@ -260,7 +267,7 @@ $selected_options_script = '';
 						jQuery('#mwqs_automap_vendors_msg').html(result);
 						//alert('Success!');
 						//location.reload();
-						window.location='<?php echo esc_url(admin_url($page_url))?>';
+						window.location='<?php echo esc_url_raw(admin_url($page_url))?>';
 					   }else{
 						 jQuery('#mwqs_automap_vendors_msg').html('Automap was timed out and could not fully complete. Please try again');
 						 //alert('Error!');			 
@@ -297,7 +304,7 @@ $selected_options_script = '';
 						jQuery('#mwqs_automap_vendors_msg_by_name').html(result);
 						//alert('Success!');
 						//location.reload();
-						window.location='<?php echo esc_url(admin_url($page_url))?>';
+						window.location='<?php echo esc_url_raw(admin_url($page_url))?>';
 					   }else{
 						 jQuery('#mwqs_automap_vendors_msg_by_name').html('Automap was timed out and could not fully complete. Please try again');
 						 //alert('Error!');			 
@@ -329,7 +336,7 @@ $selected_options_script = '';
 					   if(result!=0 && result!=''){
 						 //alert('Success');
 						 jQuery('#mwqs_cacm_msg').html('Success!');
-						 window.location='<?php echo esc_url(admin_url($page_url))?>';
+						 window.location='<?php echo esc_url_raw(admin_url($page_url))?>';
 					   }else{
 						 //alert('Error!');
 						jQuery('#mwqs_cacm_msg').html('Error!');
@@ -340,12 +347,6 @@ $selected_options_script = '';
 						jQuery('#mwqs_cacm_msg').html('Error!');
 				   }
 				});
-			}
-		});
-		
-		$('#mwqs_refresh_data_from_qbo').click(function(event){
-			if(!confirm('<?php echo esc_html__('Are you sure, you want to refresh data from QuickBooks?','mw_wc_qbo_sync')?>')){
-				event.preventDefault();
 			}
 		});
 		

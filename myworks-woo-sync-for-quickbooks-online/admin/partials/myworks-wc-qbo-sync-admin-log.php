@@ -21,12 +21,6 @@ if ( ! defined( 'ABSPATH' ) )
  $page_url = 'admin.php?page=myworks-wc-qbo-sync-log';
  
  //
- $del_log_id = (isset($_GET['del_log']))?(int) $_GET['del_log']:0;
- if($del_log_id){
-	 $wpdb->query($wpdb->prepare("DELETE FROM `".$wpdb->prefix."mw_wc_qbo_sync_log` WHERE `id` = %d",$del_log_id));
-	 $MSQS_QL->redirect($page_url);
- }
- 
  $MSQS_QL->set_per_page_from_url();
  $items_per_page = $MSQS_QL->get_item_per_page();
  
@@ -51,6 +45,11 @@ if ( ! defined( 'ABSPATH' ) )
  
  $log_q = "SELECT * FROM `".$wpdb->prefix."mw_wc_qbo_sync_log` WHERE `id` >0 $whr ORDER BY `id` DESC LIMIT $offset , $items_per_page";
  $log_data = $MSQS_QL->get_data($log_q);
+
+ // Issue #362: Intercom "ask for help" icon only when the messenger is actually configured.
+ $intercom_enabled = (bool) $MSQS_QL->get_option('mw_wc_qbo_sync_intercom_app_id');
+ // Sync-window popup URL, reused by the per-row Retry action.
+ $sync_window_url = $MSQS_QL->get_sync_window_url();
  
  /**/
  global $oqbc_nc;	
@@ -86,11 +85,10 @@ if ( ! defined( 'ABSPATH' ) )
  <table class="wp-list-table widefat fixed striped posts  menu-blue-bg">
  	<thead>
 	<tr>
-		<th style="text-align:center;" width="8%">#</th>
 		<th width="34%">&nbsp;</th>
-		<th width="36%">Message</th>
+		<th width="38%">Message</th>
 		<th width="12%">Date</th>
-		<th style="text-align:center;" width="10%">Action</th>
+		<th style="text-align:center;" width="16%">Action</th>
 	</tr>
 	</thead>
 	<tbody id="mwqs-log-list">	
@@ -99,12 +97,12 @@ if ( ! defined( 'ABSPATH' ) )
 	<?php		
 		$qb_view_link = $MSQS_QL->get_log_qbo_view_link($data);
 		$lm_dt = $MSQS_QL->log_page_msg_col_output($data);
+		$act = $MSQS_QL->get_log_action_data($data);
 	?>
 	<tr>
-		<td style="text-align:center;"><?php echo esc_html($data['id'] ?? '')?></td>
 		<td>
 		<h4 class="mq_lp_lth"><?php echo esc_html($data['log_type'] ?? '')?></h4>
-		<div class="mq_lp_tbd <?php if( !$data['success']):?>cl_err<?php endif;?>">
+		<div class="mq_lp_tbd <?php if( !$data['success']):?>cl_err<?php elseif( !empty($data['log_title']) && stripos($data['log_title'], 'Warning') !== false ):?>cl_warn<?php endif;?>">
 			<?php echo !empty($data['log_title']) ? nl2br(stripslashes($data['log_title'])) : ''; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
 		</div>
 		</td>
@@ -116,16 +114,24 @@ if ( ! defined( 'ABSPATH' ) )
 		
 		<td>
 		<span class="mq_lp_ltime"><?php echo esc_html(date('h:i:s A',strtotime($data['added_date'])));?></span>
-		<span><?php echo esc_html(date('Y-m-d',strtotime($data['added_date'])));?></span>
+		<span class="mq_lp_ldate"><?php echo esc_html(date('Y-m-d',strtotime($data['added_date'])));?></span>
 		</td>
-		<td style="text-align:center;">
-		<a class="mwqslld_btn" title="Delete" href="javascript:void(0);" onclick="javascript:if(confirm('<?php echo esc_html__('Are you sure, you want to delete this!','mw_wc_qbo_sync')?>')){window.location='<?php echo  esc_url_raw($page_url);?>&del_log=<?php echo esc_attr($data['id'])?>';}" >x</a>
-		<?php echo !empty($qb_view_link) ? $qb_view_link : ''; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
-		
-		<?php if(!empty($lm_dt['oth']) && isset($lm_dt['oth']['error_code'])):?>
-		<a target="_blank" class="lg_qb_view lg_qb_ecode" href="<?php echo esc_url($lm_dt['oth']['error_code_url']);?>" title="View QuickBooks Error Code Information (<?php echo esc_attr($lm_dt['oth']['error_code']);?>)">?</a>
+		<td style="text-align:center;" class="mqls-action-cell">
+		<div class="mqls-actions">
+		<?php if(!empty($act['wc_view_url'])):?>
+		<a class="lg_qb_view mqls-wc mqls-logo" target="_blank" href="<?php echo esc_url($act['wc_view_url']);?>" title="<?php echo esc_attr('View ' . $act['wc_view_label']);?>"><img src="<?php echo esc_url( plugins_url('myworks-woo-sync-for-quickbooks-online/admin/image/woocommerce-logo.svg') );?>" alt="<?php echo esc_attr('View ' . $act['wc_view_label']);?>" /></a>
 		<?php endif;?>
-		
+
+		<?php echo !empty($qb_view_link) ? $qb_view_link : ''; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
+
+		<?php if($act['is_error'] && !empty($act['retry_item_type']) && !empty($act['retry_id'])):?>
+		<a class="lg_qb_view mqls-retry" href="javascript:void(0);" title="<?php echo esc_attr__('Retry sync','mw_wc_qbo_sync');?>" onclick="mqlsRetry('<?php echo esc_js($act['retry_item_type']);?>',<?php echo (int) $act['retry_id'];?>);"><span class="dashicons dashicons-update"></span></a>
+		<?php endif;?>
+
+		<?php if($act['is_error'] && $intercom_enabled):?>
+		<a class="lg_qb_view mqls-help" href="javascript:void(0);" title="<?php echo esc_attr__('Ask MyWorks about this error','mw_wc_qbo_sync');?>" onclick="mqlsHelp('<?php echo esc_js($data['log_type'] ?? '');?>',<?php echo esc_attr( wp_json_encode( mb_substr( wp_strip_all_tags( stripslashes( $data['details'] ?? '' ) ), 0, 300 ) ) );?>,<?php echo esc_attr( wp_json_encode( wp_strip_all_tags( stripslashes( $data['log_title'] ?? '' ) ) ) ); ?>);"><span class="dashicons dashicons-editor-help"></span></a>
+		<?php endif;?>
+		</div>
 		</td>
 	</tr>
 	<?php $i++;endforeach;?>
@@ -151,7 +157,23 @@ if ( ! defined( 'ABSPATH' ) )
 
 </div> 
  <script type="text/javascript">
-	function search_item(){		
+	// Issue #362: retry a failed sync by reusing the manual sync-window popup (scoped to one record).
+	var mqlsSyncUrl = '<?php echo esc_js($sync_window_url);?>';
+	function mqlsRetry(itemType, id){
+		window.open(mqlsSyncUrl + '&sync_type=push&item_type=' + encodeURIComponent(itemType) + '&item_ids=' + parseInt(id, 10), 'mwqs_retry', 'width=650,height=350,scrollbars=yes,resizable=yes');
+	}
+	// Issue #362: open the Intercom messenger pre-filled with the error context.
+	// Guarded so it never throws when the messenger is not loaded on the page.
+	function mqlsHelp(logType, errMsg, logTitle){
+		var msg = (logTitle ? logTitle + ': ' : '') + "I'm having trouble syncing a " + logType + " with the error: " + errMsg;
+		if(typeof window.Intercom === 'function'){
+			window.Intercom('showNewMessage', msg);
+		}else{
+			alert('<?php echo esc_js(__('Live chat is unavailable right now. Please contact MyWorks support.','mw_wc_qbo_sync')); ?>');
+		}
+	}
+
+	function search_item(){
 		var log_search = jQuery('#log_search').val();
 		if(log_search!=''){
 			window.location = '<?php echo esc_url_raw($page_url);?>&log_search='+log_search;

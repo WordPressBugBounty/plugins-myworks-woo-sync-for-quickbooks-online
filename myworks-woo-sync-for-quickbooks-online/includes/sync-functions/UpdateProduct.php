@@ -63,11 +63,14 @@ if($include_this_function){
 			}
 			*/
 
-			$name_replace_chars = array(':');
+			$name_replace_chars = array(':', "\t", "\n", "\r");
 			$name = $this->get_array_isset($product_data,'name','',true,100,false,$name_replace_chars);
 			//
 			$name_ori_pt = $this->get_array_isset($product_data,'name_ori_pt','',true,100,false,$name_replace_chars);
 			$sku = $this->get_array_isset($product_data,'_sku','',true,100);
+			// Settings > Product can point the QuickBooks SKU at the WooCommerce MPN
+			// instead. Defaults to the SKU. Refs #464
+			$sku = $this->get_wc_product_push_sku($wc_product_id,$sku);
 			
 			$_manage_stock = $this->get_array_isset($product_data,'_manage_stock','no',true);
 			$_downloadable = $this->get_array_isset($product_data,'_downloadable','no',true);
@@ -158,7 +161,20 @@ if($include_this_function){
 			}
 			
 
-			$item->setSku($sku);
+			// An empty value here means WooCommerce has nothing to put in this field, not that
+			// the QuickBooks SKU should be cleared. The item was fetched above and is mutated in
+			// place, so leaving the setter alone keeps whatever QuickBooks already holds and sends
+			// it back unchanged. Calling setSku('') instead writes an empty <Sku>, and QuickBooks
+			// stores that: staging echoed the item back with sparse="false" and no Sku element at
+			// all, so a part number the merchant never asked to lose was gone. Rare while the SKU
+			// fills this field, because few products lack one; routine once it is filled from the
+			// MPN, which most products do not have. $sku is reassigned rather than left empty so
+			// save_qbo_item_local() below caches what QuickBooks actually holds. Refs #464
+			if($sku===''){
+				$sku = (string) $item->getSku();
+			}else{
+				$item->setSku($sku);
+			}
 
 			//$unitPrice = number_format($unitPrice, 2);
 			$unitPrice = str_replace(',','',$unitPrice);
@@ -323,8 +339,8 @@ if($include_this_function){
 				$this->save_log($log_title,$log_details,'Product',$log_status,true,'Update');
 				$this->add_qbo_item_obj_into_log_file(''.$sync_item.' Update',$product_data,$item,$this->get_IPP()->lastRequest(),$this->get_IPP()->lastResponse(),true);
 
-				$this->save_qbo_item_local($qbo_item_id,$name,$sku,$type);
-				
+				$this->save_qbo_item_local( $qbo_item_id, $name, $sku, $type );
+
 				#New
 				$r_attachment = $this->check_attachable_exists_by_entity($qbo_item_id,'Item',true); #Arr for later use
 				$a_exists = (is_array($r_attachment) && !empty($r_attachment))?true:false;

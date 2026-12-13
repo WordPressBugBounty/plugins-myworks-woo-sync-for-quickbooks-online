@@ -51,23 +51,14 @@ class QuickBooks_MerchantService_CreditCard
 		$this->_postalcode = str_replace(array('.', '-', ' '), '', $postalcode);
 		$this->_cvv = $cvv;
 		
-		$decode = array(
-			'&amp;' => '&', 
-			'&quot;' => '"', 
-			'&gt;' => '>', 
-			'&lt;' => '<', 
-			);
-		
-		// Maximum field length of 30 for address and name
-		if (strlen(htmlspecialchars($this->_name)) > 30)
-		{
-			$this->_name = str_replace(array_keys($decode), array_values($decode), substr(htmlspecialchars($this->_name), 0, 30));
-		}
-		
-		if (strlen(htmlspecialchars($this->_address)) > 30)
-		{
-			$this->_address = str_replace(array_keys($decode), array_values($decode), substr(htmlspecialchars($this->_address), 0, 30));
-		}
+		// MyWorks patch (Refs #419): the name and address are kept raw here. This used to
+		// escape, truncate the escaped string to 30, then partially decode it again through
+		// an incomplete map - it had no entry for &#039;, so an apostrophe stayed escaped and
+		// was escaped a second time downstream, and truncating escaped text could cut an
+		// entity in half. The 30-character limit is a QuickBooks field limit on the value,
+		// so it belongs on the raw string; MerchantService applies it immediately before
+		// escaping for XML.
+		// RE-APPLY THIS BLOCK AFTER ANY REFRESH OF THE VENDORED SDK.
 	}
 	
 	public function addLodgingData()

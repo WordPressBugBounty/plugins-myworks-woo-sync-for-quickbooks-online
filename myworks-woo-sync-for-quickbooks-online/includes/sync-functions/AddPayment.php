@@ -30,7 +30,7 @@ if($include_this_function){
 	}
 	
 	if(!$payment_id){
-		$this->save_log('Export Payment Error #'.$payment_id,'Woocommerce payment id not found!','Payment',0);
+		$this->save_log('Export Payment Error for Order #'.$wc_inv_id,'Woocommerce payment id not found!','Payment',0);
 		return false;
 	}
 	
@@ -57,12 +57,12 @@ if($include_this_function){
 	$ord_id_num = (!empty($wc_inv_no))?$wc_inv_no:$wc_inv_id;
 	
 	if(!$qbo_invoice_id){
-		$this->save_log('Export Payment Error #'.$payment_id,'QuickBooks invoice not found!','Payment',0);
+		$this->save_log('Export Payment Error for Order #'.$ord_id_num,'QuickBooks invoice not found!','Payment',0);
 		return false;
 	}
 	
 	if(!$qbo_customer_id){
-		$this->save_log('Export Payment Error #'.$payment_id,'QuickBooks customer not found!','Payment',0);
+		$this->save_log('Export Payment Error for Order #'.$ord_id_num,'QuickBooks customer not found!','Payment',0);
 		return false;
 	}
 	
@@ -79,11 +79,12 @@ if($include_this_function){
 
 				$_order_currency = $this->get_array_isset($payment_data,'order_currency','',true);
 				
+				# Empty/unmapped payment methods fall back to the "Other" mapping. Refs Xero#78
 				if($this->wacs_base_cur_enabled()){
 					$base_currency = get_woocommerce_currency();
-					$pm_map_data = $this->get_mapped_payment_method_data($_payment_method,$base_currency);
+					$pm_map_data = $this->get_pm_map_data_with_other_fallback($_payment_method,$base_currency);
 				}else{
-					$pm_map_data = $this->get_mapped_payment_method_data($_payment_method,$_order_currency);
+					$pm_map_data = $this->get_pm_map_data_with_other_fallback($_payment_method,$_order_currency);
 				}
 				
 				$enable_payment = (int) $this->get_array_isset($pm_map_data,'enable_payment',0);
@@ -125,7 +126,7 @@ if($include_this_function){
 				
 				if($enable_payment && $payment_amount>0){
 					if($_paid_date==''){
-						$this->save_log('Export Payment Error #'.$payment_id,'Payment date not found!','Payment',0);
+						$this->save_log('Export Payment Error for Order #'.$ord_id_num,'No payment synced to QuickBooks, as the WooCommerce order information is missing a payment method, transaction ID or payment date.','Payment',0);
 						return false;
 					}
 
@@ -143,7 +144,9 @@ if($include_this_function){
 					//$Payment->setPaymentRefNum($payment_id);
 					
 					/**/
-					$RefNum = $ord_id_num;
+					$_pmnt_order_prefix   = trim($this->get_option('mw_wc_qbo_sync_order_doc_num_prefix'));
+					$_pmnt_is_qb_next_num = $this->option_checked('mw_wc_qbo_sync_use_qb_next_ord_num_iowon') && !$this->get_qbo_company_setting('is_custom_txn_num_allowed');
+					$RefNum = (!$_pmnt_is_qb_next_num && !empty($_pmnt_order_prefix) ? $_pmnt_order_prefix : '') . $ord_id_num;
 					if($this->get_option('mw_wc_qbo_sync_qb_pmnt_ref_num_vf') == 'TXN_ID'){
 						$RefNum = $_transaction_id;
 					}
@@ -154,9 +157,9 @@ if($include_this_function){
 					}
 					
 					$_transaction_id_trim = $RefNum;
-					
+
 					$Payment->setPaymentRefNum($_transaction_id_trim);
-					
+
 					$Payment->setTxnDate($_paid_date);
 					
 					//Payment Memo Add
@@ -229,8 +232,8 @@ if($include_this_function){
 
 					if ($resp = $PaymentService->add($Context, $realm, $Payment)){
 						$qbo_pmnt_id = $this->qbo_clear_braces($resp);
-						$log_title.="Export Payment #$payment_id\n";
-						$log_details.="Payment #$payment_id has been exported, QuickBooks Payment ID is #$qbo_pmnt_id";
+						$log_title.="Export Payment for Order #$ord_id_num\n";
+						$log_details.="Payment for Order #$ord_id_num has been exported, QuickBooks Payment ID is #$qbo_pmnt_id";
 						$log_status = 1;
 						$this->save_payment_id_map($payment_id,$qbo_pmnt_id);
 						$this->save_log($log_title,$log_details,'Payment',$log_status,true,'Add');
@@ -263,14 +266,20 @@ if($include_this_function){
 
 					}else{
 						$res_err = $PaymentService->lastError($Context);
-						$log_title.="Export Payment Error #$payment_id\n";
+						$log_title.="Export Payment Error for Order #$ord_id_num\n";
 						$log_details.="Error:$res_err";
 						$this->save_log($log_title,$log_details,'Payment',$log_status,true,'Add');
 						$this->add_qbo_item_obj_into_log_file('Payment Add',$payment_data,$Payment,$this->get_IPP()->lastRequest(),$this->get_IPP()->lastResponse());
 						return false;
 					}
 				}else{
-					$this->save_log('Export Payment Error #'.$payment_id,'Payment sync not enabled for the gateway or invalid payment amount.','Payment',0);
+					// Only show error if payment method is enabled but missing required fields
+					// If payment method is disabled, return silently without logging
+					if($enable_payment && $payment_amount <= 0){
+						// Payment method is enabled but amount is invalid
+						$this->save_log('Export Payment Error for Order #'.$ord_id_num,'No payment synced to QuickBooks, as the WooCommerce order information is missing a payment method, transaction ID or payment date.','Payment',0);
+					}
+					// If $enable_payment is false (payment method disabled), return silently without error
 					return false;
 				}
 

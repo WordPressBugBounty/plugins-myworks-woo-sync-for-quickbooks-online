@@ -400,7 +400,7 @@ select * from (
 			
 			//print($sql);
 			
-			trigger_error('Database query error: ' . esc_html($errmsg), E_USER_ERROR);
+			trigger_error('Database query error: ' . esc_html($errmsg), E_USER_ERROR); // phpcs:ignore QITStandard.PHP.DebugCode.DebugFunctionFound
 			return false;
 		}
 		

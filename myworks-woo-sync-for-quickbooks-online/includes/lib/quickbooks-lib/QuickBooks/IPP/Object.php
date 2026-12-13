@@ -246,7 +246,7 @@ class QuickBooks_IPP_Object
 		}
 		else
 		{
-			trigger_error('Call to undefined method $' . esc_html(get_class($this)) . '->' . esc_html($name) . '(...)', E_USER_ERROR);
+			trigger_error('Call to undefined method $' . esc_html(get_class($this)) . '->' . esc_html($name) . '(...)', E_USER_ERROR); // phpcs:ignore QITStandard.PHP.DebugCode.DebugFunctionFound
 			return false;
 		}
 	}

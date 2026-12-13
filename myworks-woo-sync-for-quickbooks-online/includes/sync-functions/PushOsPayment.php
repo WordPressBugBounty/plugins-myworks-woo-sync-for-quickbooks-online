@@ -65,7 +65,7 @@ if($include_this_function){
 		}		
 		
 		if(!$qbo_customer_id){
-			$this->save_log('Export Payment Error #'.$payment_id,'QuickBooks customer not found!','Payment',0);
+			$this->save_log('Export Payment Error Order #'.$ord_id_num,'QuickBooks customer not found!','Payment',0);
 			return false;
 		}
 		
@@ -82,7 +82,8 @@ if($include_this_function){
 				$_payment_method_title = $this->get_array_isset($payment_data,'_payment_method_title','',true);
 
 				//$_order_currency = $this->get_array_isset($payment_data,'_order_currency','',true);
-				$pm_map_data = $this->get_mapped_payment_method_data($_payment_method,$_order_currency);
+				# Empty/unmapped payment methods fall back to the "Other" mapping. Refs Xero#78
+				$pm_map_data = $this->get_pm_map_data_with_other_fallback($_payment_method,$_order_currency);
 
 				$enable_payment = (int) $this->get_array_isset($pm_map_data,'enable_payment',0);
 				//$_paid_date = $this->get_array_isset($payment_data,'wc_inv_date','',true);
@@ -115,7 +116,9 @@ if($include_this_function){
 					//$Payment->setPaymentRefNum('Order-'.$payment_id);
 					
 					/**/
-					$RefNum = $ord_id_num;
+					$_pmnt_order_prefix   = trim($this->get_option('mw_wc_qbo_sync_order_doc_num_prefix'));
+					$_pmnt_is_qb_next_num = $this->option_checked('mw_wc_qbo_sync_use_qb_next_ord_num_iowon') && !$this->get_qbo_company_setting('is_custom_txn_num_allowed');
+					$RefNum = (!$_pmnt_is_qb_next_num && !empty($_pmnt_order_prefix) ? $_pmnt_order_prefix : '') . $ord_id_num;
 					if($this->get_option('mw_wc_qbo_sync_qb_pmnt_ref_num_vf') == 'TXN_ID' && !empty($_transaction_id)){
 						$RefNum = $_transaction_id;
 					}

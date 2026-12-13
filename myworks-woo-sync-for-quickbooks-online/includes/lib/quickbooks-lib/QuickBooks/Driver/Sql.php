@@ -3688,8 +3688,8 @@ abstract class QuickBooks_Driver_Sql extends QuickBooks_Driver
 		{
 			print('ERROR SAVING [[' . "\n");
 			print('TABLE: ' . esc_html($table) . "\n");
-			print_r($object);
-			print_r($avail);
+			print_r($object); // phpcs:ignore QITStandard.PHP.DebugCode.DebugFunctionFound
+			print_r($avail); // phpcs:ignore QITStandard.PHP.DebugCode.DebugFunctionFound
 			print(']]');
 			exit;
 		}

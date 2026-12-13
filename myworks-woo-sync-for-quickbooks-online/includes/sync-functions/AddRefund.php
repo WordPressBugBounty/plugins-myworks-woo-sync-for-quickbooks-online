@@ -59,7 +59,9 @@ if($include_this_function){
 				$wc_rfnd_date = $this->view_date($wc_rfnd_date);
 
 				//$RefundReceipt->setDocNumber($wc_inv_id.'-'.$wc_rfnd_id);
-				$RefundReceipt->setDocNumber($ord_id_num.'-'.$wc_rfnd_id);
+				$order_prefix = trim($this->get_option('mw_wc_qbo_sync_order_doc_num_prefix'));
+				$is_qb_next_ord_num = $this->option_checked('mw_wc_qbo_sync_use_qb_next_ord_num_iowon') && !$this->get_qbo_company_setting('is_custom_txn_num_allowed');
+				$RefundReceipt->setDocNumber((!$is_qb_next_ord_num && !empty($order_prefix) ? $order_prefix : '') . $ord_id_num.'-'.$wc_rfnd_id);
 				
 				$RefundReceipt->setCustomerRef("{-$qbo_customer_id}");
 				//
@@ -176,7 +178,8 @@ if($include_this_function){
 				$_order_currency = $this->get_array_isset($refund_data,'_order_currency','',true);
 				//
 				$_payment_method = $this->get_array_isset($refund_data,'_payment_method','',true);
-				$pm_map_data = $this->get_mapped_payment_method_data($_payment_method,$_order_currency);
+				# Empty/unmapped payment methods fall back to the "Other" mapping. Refs Xero#78
+				$pm_map_data = $this->get_pm_map_data_with_other_fallback($_payment_method,$_order_currency);
 				
 				$qbo_home_currency = $this->get_qbo_company_setting('h_currency');
 				if($_order_currency!='' && $qbo_home_currency!='' && $_order_currency!=$qbo_home_currency){
@@ -190,7 +193,7 @@ if($include_this_function){
 				
 				/**/
 				$_transaction_id = $this->get_array_isset($refund_data,'transaction_id','',true);
-				$RefNum = $ord_id_num;
+				$RefNum = (!$is_qb_next_ord_num && !empty($order_prefix) ? $order_prefix : '') . $ord_id_num;
 				if($this->get_option('mw_wc_qbo_sync_qb_pmnt_ref_num_vf') == 'TXN_ID'){
 					$RefNum = $_transaction_id;
 				}
@@ -210,7 +213,8 @@ if($include_this_function){
 				}
 
 				//$is_partial = true;
-				$rd_dtls = $this->get_wc_order_details_from_order($wc_rfnd_id,get_post($wc_rfnd_id));
+				$refund_order = $this->is_hpos_enabled() ? wc_get_order($wc_rfnd_id) : get_post($wc_rfnd_id);
+				$rd_dtls = $this->get_wc_order_details_from_order($wc_rfnd_id, $refund_order);
 				$rd_qii = array();$skp_rli_wp_ids = array();$skp_rli_wv_ids = array();$r_shp_dtls = array();$r_tx_dtls = array();
 				if($is_partial && $wc_rfnd_id >0){					
 					$rd_qii = (isset($rd_dtls['qbo_inv_items']))?$rd_dtls['qbo_inv_items']:array();
@@ -639,6 +643,9 @@ if($include_this_function){
 										if(!empty($qbo_item['ClassRef'])){
 											$salesItemLineDetail->setClassRef($qbo_item['ClassRef']);
 										}
+										if(!empty($qbo_item['DimensionRef'])){
+											$this->apply_ies_dimensions($line, $qbo_item['DimensionRef']);
+										}
 										
 										$gp_line->addSalesItemLineDetail($salesItemLineDetail);
 										$GroupLineDetail->addLine($gp_line);
@@ -754,6 +761,9 @@ if($include_this_function){
 									if(!empty($qbo_item['ClassRef'])){
 										$salesItemLineDetail->setClassRef($qbo_item['ClassRef']);
 									}
+									if(!empty($qbo_item['DimensionRef'])){
+										$this->apply_ies_dimensions($line, $qbo_item['DimensionRef']);
+									}
 									
 									$gp_line->addSalesItemLineDetail($salesItemLineDetail);
 									$GroupLineDetail->addLine($gp_line);
@@ -851,7 +861,9 @@ if($include_this_function){
 							}
 							
 							if($is_automated_sales_tax){
-								if($qbo_item["Taxed"]){
+								// For partial refunds, check if line item has tax
+								$line_has_tax = ($qbo_item["Taxed"] || (!empty($qbo_item['line_tax']) && $this->_abs($qbo_item['line_tax']) > 0));
+								if($line_has_tax){
 									$TaxCodeRef = ($qbo_company_country=='US')?'TAX':$qbo_tax_code;
 									if($TaxCodeRef!=''){
 										$salesItemLineDetail->setTaxCodeRef($TaxCodeRef);
@@ -886,7 +898,9 @@ if($include_this_function){
 						}
 						
 						if(!$is_partial && $is_automated_sales_tax){
-							if($qbo_item["Taxed"]){
+							// Check if line item has tax
+							$line_has_tax = ($qbo_item["Taxed"] || (!empty($qbo_item['line_tax']) && $this->_abs($qbo_item['line_tax']) > 0));
+							if($line_has_tax){
 								$TaxCodeRef = ($qbo_company_country=='US')?'TAX':$qbo_tax_code_fli;
 								if($TaxCodeRef!=''){
 									$salesItemLineDetail->setTaxCodeRef($TaxCodeRef);
@@ -909,6 +923,9 @@ if($include_this_function){
 								$salesItemLineDetail->setClassRef($qbo_item["ClassRef"]);
 							}
 						}
+						if(isset($qbo_item["DimensionRef"]) && $qbo_item["DimensionRef"]!=''){
+							$this->apply_ies_dimensions($line, $qbo_item["DimensionRef"]);
+						}
 
 						if($this->option_checked('mw_wc_qbo_sync_invoice_date')){
 							$salesItemLineDetail->setServiceDate($wc_inv_date);
@@ -923,7 +940,13 @@ if($include_this_function){
 							$line->setAmount($Amount);
 							$salesItemLineDetail->setQty($qbo_item["Qty"]);
 						}
-						
+
+						// Per-line-item QuickBooks Service Date from order item meta 'qb_service_date' (issue #311).
+						$mw_qb_service_date = !empty($qbo_item['qb_service_date']) ? trim($qbo_item['qb_service_date']) : '';
+						if($mw_qb_service_date !== '' && preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $mw_qb_service_date, $mw_qb_sd_m) && checkdate((int)$mw_qb_sd_m[2], (int)$mw_qb_sd_m[3], (int)$mw_qb_sd_m[1])){
+							$salesItemLineDetail->setServiceDate($mw_qb_service_date);
+						}
+
 						$line->addSalesItemLineDetail($salesItemLineDetail);
 						$RefundReceipt->addLine($line);
 						//if($is_partial){break;}
@@ -1009,9 +1032,13 @@ if($include_this_function){
 							$salesItemLineDetail->setQty($Qty);
 							$salesItemLineDetail->setUnitPrice($UnitPrice);
 							/**/
-							$df_ClassRef = $this->get_wc_fee_product_class_ref($df_ItemRef);
+							$df_ClassRef = $this->get_wc_fee_product_class_ref($df_ItemRef, isset($df['name']) ? $df['name'] : '');
 							if(!empty($df_ClassRef)){
 								$salesItemLineDetail->setClassRef($df_ClassRef);
+							}
+							$mw_wc_qbo_sync_inv_sr_txn_qb_dimension = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+							if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_dimension) && $this->get_qbo_company_setting('TrackDimensions')){
+								$this->apply_ies_dimensions($line, $mw_wc_qbo_sync_inv_sr_txn_qb_dimension);
 							}
 							
 							$line->addSalesItemLineDetail($salesItemLineDetail);
@@ -1045,6 +1072,10 @@ if($include_this_function){
 							$mw_wc_qbo_sync_inv_sr_txn_qb_class = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_class');
 							if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_class) && $this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
 								$salesItemLineDetail->setClassRef($mw_wc_qbo_sync_inv_sr_txn_qb_class);
+							}
+							$mw_wc_qbo_sync_inv_sr_txn_qb_dimension = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+							if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_dimension) && $this->get_qbo_company_setting('TrackDimensions')){
+								$this->apply_ies_dimensions($line, $mw_wc_qbo_sync_inv_sr_txn_qb_dimension);
 							}
 							
 							$salesItemLineDetail->setUnitPrice($pgc_amount);
@@ -1085,6 +1116,10 @@ if($include_this_function){
 							$mw_wc_qbo_sync_inv_sr_txn_qb_class = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_class');
 							if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_class) && $this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
 								$salesItemLineDetail->setClassRef($mw_wc_qbo_sync_inv_sr_txn_qb_class);
+							}
+							$mw_wc_qbo_sync_inv_sr_txn_qb_dimension = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+							if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_dimension) && $this->get_qbo_company_setting('TrackDimensions')){
+								$this->apply_ies_dimensions($line, $mw_wc_qbo_sync_inv_sr_txn_qb_dimension);
 							}
 							
 							$salesItemLineDetail->setUnitPrice($gc_amount);
@@ -1135,6 +1170,10 @@ if($include_this_function){
 							$mw_wc_qbo_sync_inv_sr_txn_qb_class = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_class');
 							if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_class) && $this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
 								$salesItemLineDetail->setClassRef($mw_wc_qbo_sync_inv_sr_txn_qb_class);
+							}
+							$mw_wc_qbo_sync_inv_sr_txn_qb_dimension = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+							if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_dimension) && $this->get_qbo_company_setting('TrackDimensions')){
+								$this->apply_ies_dimensions($line, $mw_wc_qbo_sync_inv_sr_txn_qb_dimension);
 							}
 							
 							$salesItemLineDetail->setUnitPrice($pgc_amount);
@@ -1298,9 +1337,13 @@ if($include_this_function){
 
 
 					$salesItemLineDetail->setItemRef($shipping_product_arr["ItemRef"]);
+					$salesItemLineDetail->setQty(1);
 
 					if(isset($shipping_product_arr["ClassRef"]) && $shipping_product_arr["ClassRef"]!=''){
 					  $salesItemLineDetail->setClassRef($shipping_product_arr["ClassRef"]);
+					}
+					if(isset($shipping_product_arr["DimensionRef"]) && $shipping_product_arr["DimensionRef"]!=''){
+						$this->apply_ies_dimensions($line, $shipping_product_arr["DimensionRef"]);
 					}
 
 					$salesItemLineDetail->setUnitPrice($order_shipping_total);
@@ -1352,9 +1395,13 @@ if($include_this_function){
 				}
 				$discount_line_item_allowed = false;
 				
-				if(count($used_coupons) && $discount_line_item_allowed){
+				if(count($used_coupons)){
 				  foreach($used_coupons as $coupon){
 					$coupon_name = $coupon['name'];
+					$is_specifically_mapped = $this->has_specific_coupon_mapping($coupon_name);
+					if(!$discount_line_item_allowed && !$is_specifically_mapped){
+					  continue;
+					}
 					$coupon_discount_amount = $coupon['discount_amount'];
 					$coupon_discount_amount = -1 * $this->_abs($coupon_discount_amount);
 
@@ -1364,7 +1411,7 @@ if($include_this_function){
 					$line = new QuickBooks_IPP_Object_Line();
 
 					$line->setDetailType('SalesItemLineDetail');
-					if($qbo_is_discount_allowed){
+					if($qbo_is_discount_allowed && !$is_specifically_mapped){
 					  $line->setAmount(0);
 					}else{
 					  $line->setAmount($coupon_discount_amount);
@@ -1375,10 +1422,14 @@ if($include_this_function){
 
 					$salesItemLineDetail = new QuickBooks_IPP_Object_SalesItemLineDetail();
 					$salesItemLineDetail->setItemRef($coupon_product_arr['ItemRef']);
+					$salesItemLineDetail->setQty(1);
 					if(isset($coupon_product_arr["ClassRef"]) && $coupon_product_arr["ClassRef"]!=''){
 					  $salesItemLineDetail->setClassRef($coupon_product_arr["ClassRef"]);
 					}
-					if($qbo_is_discount_allowed){
+					if(isset($coupon_product_arr["DimensionRef"]) && $coupon_product_arr["DimensionRef"]!=''){
+						$this->apply_ies_dimensions($line, $coupon_product_arr["DimensionRef"]);
+					}
+					if($qbo_is_discount_allowed && !$is_specifically_mapped){
 					  //$salesItemLineDetail->setUnitPrice(0);
 					}else{
 					  $salesItemLineDetail->setUnitPrice($coupon_discount_amount);
@@ -1522,6 +1573,10 @@ if($include_this_function){
 						if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_class) && $this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
 							$salesItemLineDetail->setClassRef($mw_wc_qbo_sync_inv_sr_txn_qb_class);
 						}
+						$mw_wc_qbo_sync_inv_sr_txn_qb_dimension = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+						if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_dimension) && $this->get_qbo_company_setting('TrackDimensions')){
+							$this->apply_ies_dimensions($line, $mw_wc_qbo_sync_inv_sr_txn_qb_dimension);
+						}
 						
 						$salesItemLineDetail->setUnitPrice($txn_fee_amount);
 						
@@ -1589,10 +1644,22 @@ if($include_this_function){
 					}
 					
 					if($this->wacs_base_cur_enabled()){
-						$otli_desc.= " ({$_order_currency} {$_order_total_tax})";
-						$UnitPrice = $_order_total_tax_base_currency;
+						if($is_partial){
+							// For partial refunds, use the actual refund tax amount
+							$refund_total_tax = $r_order_tax + $r_order_shipping_tax;
+							$otli_desc.= " ({$_order_currency} {$refund_total_tax})";
+							$UnitPrice = $refund_total_tax; // Need to convert to base currency if applicable
+						} else {
+							$otli_desc.= " ({$_order_currency} {$_order_total_tax})";
+							$UnitPrice = $_order_total_tax_base_currency;
+						}
 					}else{
-						$UnitPrice = $_order_total_tax;
+						if($is_partial){
+							// For partial refunds, use the actual refund tax amount
+							$UnitPrice = $r_order_tax + $r_order_shipping_tax;
+						} else {
+							$UnitPrice = $_order_total_tax;
+						}
 					}
 					
 					$Amount = $Qty*$UnitPrice;
@@ -1616,6 +1683,10 @@ if($include_this_function){
 					if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_class) && $this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
 						$salesItemLineDetail->setClassRef($mw_wc_qbo_sync_inv_sr_txn_qb_class);
 					}
+					$mw_wc_qbo_sync_inv_sr_txn_qb_dimension = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+					if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_dimension) && $this->get_qbo_company_setting('TrackDimensions')){
+						$this->apply_ies_dimensions($line, $mw_wc_qbo_sync_inv_sr_txn_qb_dimension);
+					}
 					
 					$line->addSalesItemLineDetail($salesItemLineDetail);
 					$RefundReceipt->addLine($line);
@@ -1637,28 +1708,36 @@ if($include_this_function){
 				/*Add Refund Tax*/
 				
 				//AST
-				if($is_automated_sales_tax){					
+				if($is_automated_sales_tax){
 					$TotalTax = 0;
 					if($qbo_is_shipping_allowed){
 						//$TotalTax = $_order_tax;
-						if(!$is_partial || ($is_partial && !empty($r_tx_dtls))){
-							$TotalTax = $_order_tax+$_order_shipping_tax;
+						if($is_partial){
+							// For partial refunds, use the actual refund tax amounts
+							$TotalTax = $r_order_tax + $r_order_shipping_tax;
+						} else {
+							// For full refunds, use the full order tax
+							$TotalTax = $_order_tax + $_order_shipping_tax;
 						}
 					}else{
-						if(!$is_partial || ($is_partial && !empty($r_tx_dtls))){
-							$TotalTax = $_order_tax+$_order_shipping_tax;
-						}							
+						if($is_partial){
+							// For partial refunds, use the actual refund tax amounts
+							$TotalTax = $r_order_tax + $r_order_shipping_tax;
+						} else {
+							// For full refunds, use the full order tax
+							$TotalTax = $_order_tax + $_order_shipping_tax;
+						}
 					}
-					
+
 					if($TotalTax > 0){
 						$TxnTaxDetail = new QuickBooks_IPP_Object_TxnTaxDetail();
 						if(!empty($qbo_tax_code)){
 							$TxnTaxDetail->setTxnTaxCodeRef($qbo_tax_code);
-						}							
-						
-						$TxnTaxDetail->setTotalTax($TotalTax);						
+						}
+
+						$TxnTaxDetail->setTotalTax($TotalTax);
 						$RefundReceipt->addTxnTaxDetail($TxnTaxDetail);
-					}												
+					}
 				}
 				
 				if($apply_tax && $is_tax_applied && $Tax_Rate_Ref!=''  && $Tax_Name!=''){
@@ -1770,7 +1849,27 @@ if($include_this_function){
 				  }
 
 				}
-				
+
+				// FIX: Recalculate TotalAmt to match sum of line amounts to avoid rounding errors
+				// QuickBooks validates that TotalAmt must equal the sum of all line item amounts
+				// This prevents error -37111 when rounding causes mismatches
+				if($is_partial){
+					$calculated_total = 0;
+					$lines = $RefundReceipt->getLine();
+					if(is_array($lines) && !empty($lines)){
+						foreach($lines as $line){
+							$line_amount = $line->getAmount();
+							if($line_amount){
+								$calculated_total += $line_amount;
+							}
+						}
+					}
+					// Only update if we have a calculated total to prevent setting it to 0
+					if($calculated_total > 0){
+						$RefundReceipt->setTotalAmt($calculated_total);
+					}
+				}
+
 				/**/
 				if($this->option_checked('mw_wc_qbo_sync_qb_ap_tx_aft_discount')){
 					$RefundReceipt->setApplyTaxAfterDiscount(true);
@@ -1854,6 +1953,14 @@ if($include_this_function){
 				
 				/**/
 				$mw_wc_qbo_sync_inv_sr_txn_qb_department = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_department');
+				// Map > Rules + existing-map fallback: if no global txn-level Department is set,
+				// use the first plain Department ID captured during line-item / shipping / coupon / fee
+				// resolution. record_txn_dimension_id() filters out IES Custom Dimension combos
+				// so IES companies with real Custom Dimensions still apply them per-line.
+				if (empty($mw_wc_qbo_sync_inv_sr_txn_qb_department) && $this->get_qbo_company_setting('TrackDepartments')) {
+					$_rule_dept = $this->get_first_txn_dimension_id();
+					if (!empty($_rule_dept)) { $mw_wc_qbo_sync_inv_sr_txn_qb_department = $_rule_dept; }
+				}
 				if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_department)){
 					$RefundReceipt->setDepartmentRef($mw_wc_qbo_sync_inv_sr_txn_qb_department);
 					$is_dpt_added = true;
@@ -1909,6 +2016,10 @@ if($include_this_function){
 					if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_class) && $this->get_qbo_company_setting('ClassTrackingPerTxnLine')){
 						$salesItemLineDetail->setClassRef($mw_wc_qbo_sync_inv_sr_txn_qb_class);
 					}
+					$mw_wc_qbo_sync_inv_sr_txn_qb_dimension = $this->get_option('mw_wc_qbo_sync_inv_sr_txn_qb_dimension');
+					if(!empty($mw_wc_qbo_sync_inv_sr_txn_qb_dimension) && $this->get_qbo_company_setting('TrackDimensions')){
+						$this->apply_ies_dimensions($line, $mw_wc_qbo_sync_inv_sr_txn_qb_dimension);
+					}
 						
 					$salesItemLineDetail->setUnitPrice($RefundReceipt->getTotalAmt());
 
@@ -1930,6 +2041,9 @@ if($include_this_function){
 				$log_details = "";
 				$log_status = 0;
 				
+				// QuickBooks tax engine (2026-11-13): non-US documents using the Shipping field need a discount line.
+				$this->add_zero_discount_for_shipping_field( $RefundReceipt, $qbo_company_country );
+
 				if ($resp = $RefundReceiptService->add($Context, $realm, $RefundReceipt)){
 					$qbo_rfnd_id = $this->qbo_clear_braces($resp);
 					$log_title.="Export Refund #$wc_rfnd_id Order #$ord_id_num\n";
