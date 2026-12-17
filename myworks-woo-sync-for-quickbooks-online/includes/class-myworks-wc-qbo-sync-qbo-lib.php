@@ -13607,8 +13607,15 @@ class MyWorks_WC_QBO_Sync_QBO_Lib {
 				if ($this->is_hpos_enabled()) {
 					// HPOS-compatible implementation using direct SQL queries
 					global $wpdb;
-					$date_whr = " AND o.`date_updated_gmt` >= '{$last_q_int_dt}' AND o.`date_updated_gmt` <= '{$wp_date_time_c}' ";
-					
+					// date_updated_gmt is UTC, but $wp_date_time_c is the site's local time. Comparing
+					// the two shifted the window by the site's UTC offset: hours late west of UTC, and
+					// entirely in the future east of UTC, so orders set outside wp-admin were synced
+					// hours late or never. Build the HPOS window in UTC. The legacy branch below
+					// compares local post_modified with local time and is already consistent (Refs #475).
+					$now_gmt           = gmdate( 'Y-m-d H:i:s' );
+					$last_q_int_dt_gmt = gmdate( 'Y-m-d H:i:s', time() - ( $qc_it_m * MINUTE_IN_SECONDS ) );
+					$date_whr          = $wpdb->prepare( ' AND o.`date_updated_gmt` >= %s AND o.`date_updated_gmt` <= %s ', $last_q_int_dt_gmt, $now_gmt );
+
 					$sql = "
 					SELECT DISTINCT(o.id), o.status, o.date_updated_gmt, o.transaction_id
 					FROM

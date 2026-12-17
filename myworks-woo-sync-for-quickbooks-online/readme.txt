@@ -3,7 +3,7 @@ Contributors: myworksdesign
 Donate link: https://myworks.software
 Tags: quickbooks, quickbooks online, quickbooks desktop, woocommerce quickbooks, woocommerce quickbooks sync
 Requires at least: 5.3
-Stable tag: 3.1.2
+Stable tag: 3.1.3
 Requires PHP: 7.3
 Tested up to: 7.2
 License: GPLv2 or later
@@ -154,6 +154,19 @@ A: There sure are! We support over 25+ popular WooCommerce extensions - all incl
 6. Advanced payment syncing, including transaction fees & multicurrency support.
 
 == Changelog ==
+= 2026-12-16 version 3.1.3 =
+* Resolved issue causing orders set to a sync status outside the WordPress admin (for example by ShipStation, ShipHero, a marketplace connector or the REST API) to sync to QuickBooks hours late, or not at all on stores east of UTC, when "Catch recent unsynced orders" was relied on and the store runs HPOS
+* If your store ran any version from 3.0.4 to 3.1.2 with HPOS enabled, check Push > Order for orders still showing Not Synced and push them. On stores east of UTC, orders changed outside the WordPress admin may not have synced at all while those versions were installed
+
+= 2026-12-11 version 3.1.2 =
+* Added the option to sync a product's MPN to QuickBooks in place of its SKU, in Settings > Product. The field you choose fills the QuickBooks SKU in both directions, so a manufacturer part number can be used as the matching key between the two systems
+* Resolved issue causing a variation's stock not to sync when you saved the product, if another variation on the same product already held the quantity you entered
+* Resolved issue causing a product update to clear the SKU stored in QuickBooks when the WooCommerce product had no SKU
+* Resolved issue causing a rescan of QuickBooks products, customers or vendors to delete existing mappings when the read from QuickBooks failed part way through
+* Resolved issue causing scheduled stock and price pulls to stop part way through without reporting it
+* Resolved issue causing a scheduled product or payment pull to skip a period of changes when the read from QuickBooks failed
+* Improved compatibility with WordPress 7.2 and WooCommerce 11.4.0
+
 = 2026-11-17 version 3.1.1 =
 * Resolved issue causing QuickBooks to reject non-US orders and refunds that include shipping with Error 6000 "QuickBooks encountered an error while calculating tax", following a QuickBooks change on November 13
 * Resolved issue causing order and payment syncs to fail on stores running HPOS when add-ons such as gift cards or shipment tracking had saved data on the order

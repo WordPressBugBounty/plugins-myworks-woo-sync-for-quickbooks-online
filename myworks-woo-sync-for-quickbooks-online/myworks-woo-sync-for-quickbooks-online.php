@@ -9,7 +9,7 @@
  * Plugin Name:       MyWorks Sync for WooCommerce & QuickBooks Online
  * Plugin URI:        https://myworks.software/integrations/sync-woocommerce-quickbooks-online
  * Description:       Automatically sync your WooCommerce store with QuickBooks Online - in real-time! Easily sync customers, orders, payments, products, inventory and more between your WooCommerce store and QuickBooks Online. Your complete solution to streamline your accounting workflow.
- * Version:           3.1.2
+ * Version:           3.1.3
  * Author:            MyWorks
  * Author URI:        https://myworks.software/
  * License:           GPL v2 or later

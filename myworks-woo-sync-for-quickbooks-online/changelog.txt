@@ -1,5 +1,8 @@
 *** MyWorks Sync for WooCommerce & QuickBooks Online ***
 
+= 2026-12-16 version 3.1.3 =
+* Resolved issue causing orders set to a sync status outside the WordPress admin (for example by ShipStation, ShipHero, a marketplace connector or the REST API) to sync to QuickBooks hours late, or not at all on stores east of UTC, when "Catch recent unsynced orders" was relied on and the store runs HPOS
+
 = 2026-12-11 version 3.1.2 =
 * Added the option to sync a product's MPN to QuickBooks in place of its SKU, in Settings > Product. The field you choose fills the QuickBooks SKU in both directions, so a manufacturer part number can be used as the matching key between the two systems
 * Resolved issue causing a variation's stock not to sync when you saved the product, if another variation on the same product already held the quantity you entered
